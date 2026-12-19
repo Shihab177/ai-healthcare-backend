@@ -9,6 +9,12 @@ import { env } from './config/env.js';
 import { errorHandler, notFoundHandler } from './middlewares/error-handler.js';
 import { apiLimiter } from './middlewares/rate-limit.js';
 import { adminRouter } from './modules/admin/admin.routes.js';
+import { aiRouter } from './modules/ai/ai.routes.js';
+import { configRouter } from './modules/feature-flags/feature-flag.routes.js';
+import { privacyRouter } from './modules/privacy/privacy.routes.js';
+import { supportRouter } from './modules/support/support.routes.js';
+import { healthMetricRouter } from './modules/health-metrics/health-metric.routes.js';
+import { medicationReminderRouter } from './modules/medication-reminders/medication-reminder.routes.js';
 import { appointmentRouter } from './modules/appointments/appointment.routes.js';
 import { medicalRecordRouter } from './modules/medical-records/medical-record.routes.js';
 import { notificationRouter } from './modules/notifications/notification.routes.js';
@@ -30,7 +36,9 @@ export function createApp() {
     pinoHttp({
       logger,
       genReqId: (req, res) => {
-        const id = (req.headers['x-request-id'] as string | undefined) ?? randomUUID();
+        // Accept a caller's id only if it is short and plain: it goes into logs and a header.
+        const given = req.headers['x-request-id'];
+        const id = typeof given === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(given) ? given : randomUUID();
         res.setHeader('x-request-id', id);
         return id;
       },
@@ -68,6 +76,12 @@ export function createApp() {
   v1.use('/notifications', notificationRouter);
   v1.use('/medical-records', medicalRecordRouter);
   v1.use('/prescriptions', prescriptionRouter);
+  v1.use('/ai', aiRouter);
+  v1.use('/health-metrics', healthMetricRouter);
+  v1.use('/medication-reminders', medicationReminderRouter);
+  v1.use('/support', supportRouter);
+  v1.use('/config', configRouter);
+  v1.use('/me', privacyRouter);
   // Stand-in for Cloudinary during development. Env validation forbids it in production.
   if (env.STORAGE_DRIVER === 'local') v1.use('/dev-storage', devStorageRouter);
   v1.use('/admin', adminRouter);

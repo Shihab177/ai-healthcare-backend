@@ -7,9 +7,12 @@ import { env } from '../../config/env.js';
 import { prisma, type Tx } from '../../database/prisma.js';
 import type { RoleName } from '../../generated/prisma/enums.js';
 import { recordAudit } from '../audit-logs/audit-log.service.js';
+import { revokeAllDevices } from '../notifications/device.service.js';
+import { messages } from '../notifications/messages.js';
+import { notify } from '../notifications/notification.service.js';
 import type { RegisterInput } from './auth.schema.js';
 import { consumeOtp, issueOtp } from './otp.service.js';
-import { createRefreshToken, hashRefreshToken, signAccessToken } from './token.service.js';
+import { MFA_TOKEN_TTL_SECONDS, createRefreshToken, hashRefreshToken, signAccessToken, signMfaToken } from './token.service.js';
 
 const MAX_FAILED_LOGINS = 5;
 const LOCK_MINUTES = 15;
@@ -37,7 +40,13 @@ function maskDestination(destination: string) {
   return `${destination.slice(0, 4)}****${destination.slice(-2)}`;
 }
 
-async function createSession(userId: string, roles: RoleName[], ctx: RequestContext, tx: Tx = prisma) {
+export async function createSession(
+  userId: string,
+  roles: RoleName[],
+  ctx: RequestContext,
+  tx: Tx = prisma,
+  mfaVerifiedAt: Date | null = null,
+) {
   const sessionId = randomUUID();
   const { token, tokenHash } = createRefreshToken();
   const expiresAt = new Date(Date.now() + env.REFRESH_TOKEN_TTL_DAYS * 24 * 60 * 60 * 1000);
@@ -50,6 +59,7 @@ async function createSession(userId: string, roles: RoleName[], ctx: RequestCont
       deviceInfo: ctx.deviceInfo ?? null,
       ipHash: hashIp(ctx.ip),
       expiresAt,
+      mfaVerifiedAt,
     },
   });
 
@@ -64,7 +74,7 @@ async function createSession(userId: string, roles: RoleName[], ctx: RequestCont
   };
 }
 
-async function loadRoles(userId: string, tx: Tx = prisma): Promise<RoleName[]> {
+export async function loadRoles(userId: string, tx: Tx = prisma): Promise<RoleName[]> {
   const rows = await tx.userRole.findMany({ where: { userId }, select: { role: true } });
   return rows.map((row) => row.role);
 }
@@ -154,12 +164,35 @@ export async function resendRegistrationOtp(identifier: string) {
 
 // ───────────────────────────── Login ─────────────────────────────
 
-export async function login(identifier: string, password: string, ctx: RequestContext) {
+/** Count a failed password or second-factor attempt; lock the account after MAX_FAILED_LOGINS. */
+export async function recordFailedAttempt(user: { id: string; failedLoginAttempts: number }, ctx: RequestContext, kind: 'password' | 'mfa') {
+  const attempts = user.failedLoginAttempts + 1;
+  const lock = attempts >= MAX_FAILED_LOGINS;
+  await prisma.user.update({
+    where: { id: user.id },
+    data: lock
+      ? { failedLoginAttempts: 0, lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60 * 1000) }
+      : { failedLoginAttempts: attempts },
+  });
+  await recordAudit({
+    actorId: user.id,
+    action: lock ? 'AUTH_ACCOUNT_LOCKED' : kind === 'mfa' ? 'AUTH_MFA_FAILED' : 'AUTH_LOGIN_FAILED',
+    resourceType: 'user',
+    resourceId: user.id,
+    ip: ctx.ip,
+  });
+}
+
+export type LoginResult =
+  | { mfaRequired: false; tokens: Awaited<ReturnType<typeof createSession>>['tokens'] }
+  | { mfaRequired: true; mfaToken: string; expiresIn: number };
+
+export async function login(identifier: string, password: string, ctx: RequestContext): Promise<LoginResult> {
   const invalid = AppError.unauthorized('Invalid credentials', 'INVALID_CREDENTIALS');
 
   const user = await prisma.user.findFirst({
     where: identifierWhere(identifier),
-    select: { id: true, passwordHash: true, status: true, failedLoginAttempts: true, lockedUntil: true },
+    select: { id: true, passwordHash: true, status: true, failedLoginAttempts: true, lockedUntil: true, mfaEnabledAt: true },
   });
 
   if (!user) {
@@ -174,21 +207,7 @@ export async function login(identifier: string, password: string, ctx: RequestCo
   const passwordOk = await argon2.verify(user.passwordHash, password);
 
   if (!passwordOk) {
-    const attempts = user.failedLoginAttempts + 1;
-    const lock = attempts >= MAX_FAILED_LOGINS;
-    await prisma.user.update({
-      where: { id: user.id },
-      data: lock
-        ? { failedLoginAttempts: 0, lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60 * 1000) }
-        : { failedLoginAttempts: attempts },
-    });
-    await recordAudit({
-      actorId: user.id,
-      action: lock ? 'AUTH_ACCOUNT_LOCKED' : 'AUTH_LOGIN_FAILED',
-      resourceType: 'user',
-      resourceId: user.id,
-      ip: ctx.ip,
-    });
+    await recordFailedAttempt(user, ctx, 'password');
     throw invalid;
   }
 
@@ -201,6 +220,12 @@ export async function login(identifier: string, password: string, ctx: RequestCo
   }
 
   const rehash = argon2.needsRehash(user.passwordHash) ? await hashPassword(password) : undefined;
+
+  // Two-factor: no session yet. The client exchanges this token plus a code at /auth/mfa/verify.
+  if (user.mfaEnabledAt) {
+    if (rehash) await prisma.user.update({ where: { id: user.id }, data: { passwordHash: rehash } });
+    return { mfaRequired: true, mfaToken: signMfaToken(user.id), expiresIn: MFA_TOKEN_TTL_SECONDS };
+  }
 
   return prisma.$transaction(async (tx) => {
     await tx.user.update({
@@ -215,7 +240,7 @@ export async function login(identifier: string, password: string, ctx: RequestCo
     const roles = await loadRoles(user.id, tx);
     const { tokens } = await createSession(user.id, roles, ctx, tx);
     await recordAudit({ actorId: user.id, action: 'AUTH_LOGIN', resourceType: 'user', resourceId: user.id, ip: ctx.ip }, tx);
-    return tokens;
+    return { mfaRequired: false as const, tokens };
   });
 }
 
@@ -262,6 +287,8 @@ export async function refresh(refreshToken: string, ctx: RequestContext) {
       roles,
       { ip: ctx.ip, deviceInfo: ctx.deviceInfo ?? session.deviceInfo ?? undefined },
       tx,
+      // A second factor proved at sign-in stays proved for the life of the session chain.
+      session.mfaVerifiedAt,
     );
     // Conditional update: if two refreshes race, only one wins.
     const { count } = await tx.refreshSession.updateMany({
@@ -286,6 +313,8 @@ export async function logoutAll(userId: string, ctx: RequestContext) {
     where: { userId, revokedAt: null },
     data: { revokedAt: new Date() },
   });
+  // Signed out everywhere: stop pushing to those phones too.
+  await revokeAllDevices(userId);
   await recordAudit({ actorId: userId, action: 'AUTH_LOGOUT_ALL', resourceType: 'user', resourceId: userId, ip: ctx.ip });
   return { revokedSessions: count };
 }
@@ -335,6 +364,8 @@ export async function resetPassword(identifier: string, code: string, newPasswor
       data: { passwordHash, failedLoginAttempts: 0, lockedUntil: null },
     });
     await tx.refreshSession.updateMany({ where: { userId: user.id, revokedAt: null }, data: { revokedAt: new Date() } });
+    await revokeAllDevices(user.id, tx);
+    await notify(tx, user.id, 'SECURITY_PASSWORD_CHANGED', messages.passwordChanged().title, messages.passwordChanged().body);
     await recordAudit({ actorId: user.id, action: 'AUTH_PASSWORD_RESET', resourceType: 'user', resourceId: user.id, ip: ctx.ip }, tx);
   });
 }
@@ -359,6 +390,7 @@ export async function changePassword(
       where: { userId, revokedAt: null, id: { not: sessionId } },
       data: { revokedAt: new Date() },
     });
+    await notify(tx, userId, 'SECURITY_PASSWORD_CHANGED', messages.passwordChanged().title, messages.passwordChanged().body);
     await recordAudit({ actorId: userId, action: 'AUTH_PASSWORD_CHANGED', resourceType: 'user', resourceId: userId, ip: ctx.ip }, tx);
   });
 }

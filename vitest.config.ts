@@ -15,6 +15,7 @@ export default defineConfig({
       CLOUDINARY_API_KEY: '123456789',
       CLOUDINARY_API_SECRET: 'test-cloudinary-secret',
       LOCAL_STORAGE_DIR: 'storage-test',
+      AI_PROVIDER: 'fake',
     },
   },
 });

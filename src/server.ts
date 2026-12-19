@@ -2,12 +2,15 @@ import { createApp } from './app.js';
 import { logger } from './common/logger/logger.js';
 import { env } from './config/env.js';
 import { prisma } from './database/prisma.js';
+import { startJobs, stopJobs } from './jobs/scheduler.js';
 
 const app = createApp();
 
 const server = app.listen(env.PORT, () => {
   logger.info(`API listening on http://localhost:${env.PORT} (${env.NODE_ENV})`);
 });
+
+if (env.JOBS_ENABLED) startJobs();
 
 let shuttingDown = false;
 
@@ -20,6 +23,7 @@ async function shutdown(signal: string) {
   forceExit.unref();
 
   server.close(async () => {
+    await stopJobs();
     await prisma.$disconnect();
     process.exit(0);
   });

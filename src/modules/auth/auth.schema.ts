@@ -56,4 +56,17 @@ export const changePasswordSchema = z.object({
   newPassword: passwordSchema,
 });
 
+// Six-digit authenticator code, or a recovery code like ABCD-EF23.
+const mfaCodeSchema = z.string().trim().min(6).max(16);
+const totpCodeSchema = z.string().trim().regex(/^\d{6}$/, 'Enter the 6-digit code from your authenticator app');
+
+export const mfaVerifySchema = z.object({
+  mfaToken: z.string().min(20).max(1024),
+  code: mfaCodeSchema,
+  deviceInfo: z.string().max(255).optional(),
+});
+export const mfaEnableSchema = z.object({ code: totpCodeSchema });
+export const mfaRegenerateSchema = z.object({ code: totpCodeSchema });
+export const mfaDisableSchema = z.object({ password: z.string().min(1).max(128), code: mfaCodeSchema });
+
 export type RegisterInput = z.infer<typeof registerSchema>;

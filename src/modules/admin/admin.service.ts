@@ -136,3 +136,152 @@ export async function reviewDoctor(
 
   return { doctorId, verificationStatus: status };
 }
+
+// ───────────────────────────── User detail and roles ─────────────────────────────
+
+/** Account facts for support and admin work. No health data. */
+export async function getUserDetail(userId: string) {
+  const user = await prisma.user.findUnique({
+    where: { id: userId },
+    select: {
+      id: true,
+      fullName: true,
+      email: true,
+      phone: true,
+      status: true,
+      emailVerifiedAt: true,
+      phoneVerifiedAt: true,
+      failedLoginAttempts: true,
+      lockedUntil: true,
+      lastLoginAt: true,
+      mfaEnabledAt: true,
+      createdAt: true,
+      roles: { select: { role: true, createdAt: true } },
+      doctorProfile: { select: { id: true, verificationStatus: true, registrationNumber: true } },
+      patientProfile: { select: { id: true } },
+    },
+  });
+  if (!user) throw AppError.notFound('User');
+  const now = new Date();
+  const [activeSessions, activeDevices, openTickets, recentAdminActions] = await Promise.all([
+    prisma.refreshSession.count({ where: { userId, revokedAt: null, expiresAt: { gt: now } } }),
+    prisma.deviceToken.count({ where: { userId, revokedAt: null } }),
+    prisma.supportTicket.count({ where: { userId, status: { in: ['OPEN', 'IN_PROGRESS'] } } }),
+    prisma.auditLog.findMany({
+      where: { resourceType: 'user', resourceId: userId, action: { startsWith: 'ADMIN_' } },
+      select: { action: true, reason: true, metadata: true, createdAt: true, actorId: true },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    }),
+  ]);
+  return { ...user, activeSessions, activeDevices, openTickets, recentAdminActions };
+}
+
+const MANAGED_ROLES = ['ADMIN', 'SUPPORT'] as const;
+type ManagedRole = (typeof MANAGED_ROLES)[number];
+
+/**
+ * Grant or remove staff roles. Patient and doctor roles come from sign-up and
+ * verification, not from here. The user is signed out everywhere so the new
+ * roles take effect on their next sign-in.
+ */
+export async function setStaffRoles(
+  adminId: string,
+  userId: string,
+  input: { add: ManagedRole[]; remove: ManagedRole[]; reason: string },
+  ip?: string,
+) {
+  if (adminId === userId) throw AppError.badRequest('You cannot change your own roles');
+  if (input.add.some((r) => input.remove.includes(r))) throw AppError.badRequest('A role cannot be added and removed at once');
+
+  const user = await prisma.user.findUnique({ where: { id: userId }, select: { status: true, roles: { select: { role: true } } } });
+  if (!user) throw AppError.notFound('User');
+  if (input.add.length && user.status !== 'ACTIVE') throw AppError.conflict('Only active users can be given staff roles', 'USER_NOT_ACTIVE');
+
+  await prisma.$transaction(async (tx) => {
+    if (input.remove.includes('ADMIN')) {
+      const admins = await tx.userRole.count({ where: { role: 'ADMIN', user: { status: 'ACTIVE' } } });
+      const isAdmin = user.roles.some((r) => r.role === 'ADMIN');
+      if (isAdmin && admins <= 1) throw AppError.conflict('The last admin cannot be removed', 'LAST_ADMIN');
+    }
+    if (input.add.length) {
+      await tx.userRole.createMany({ data: input.add.map((role) => ({ userId, role })), skipDuplicates: true });
+    }
+    if (input.remove.length) {
+      await tx.userRole.deleteMany({ where: { userId, role: { in: input.remove } } });
+    }
+    await tx.refreshSession.updateMany({ where: { userId, revokedAt: null }, data: { revokedAt: new Date() } });
+    await recordAudit(
+      {
+        actorId: adminId,
+        action: 'ADMIN_USER_ROLES_CHANGED',
+        resourceType: 'user',
+        resourceId: userId,
+        reason: input.reason,
+        ip,
+        metadata: { add: input.add, remove: input.remove },
+      },
+      tx,
+    );
+  });
+
+  const roles = await prisma.userRole.findMany({ where: { userId }, select: { role: true } });
+  return { userId, roles: roles.map((r) => r.role) };
+}
+
+// ───────────────────────────── Appointment monitoring ─────────────────────────────
+
+/** Operational view. The visit reason, notes and cancellation text are clinical and are left out. */
+const adminAppointmentSelect = {
+  id: true,
+  type: true,
+  status: true,
+  startsAt: true,
+  endsAt: true,
+  timezone: true,
+  feeAmount: true,
+  currency: true,
+  rescheduleCount: true,
+  createdAt: true,
+  confirmedAt: true,
+  checkedInAt: true,
+  completedAt: true,
+  cancelledAt: true,
+  cancelledById: true,
+  doctor: { select: { id: true, user: { select: { id: true, fullName: true } } } },
+  patient: { select: { id: true, user: { select: { id: true, fullName: true } } } },
+} as const;
+
+export async function listAppointments(
+  filters: {
+    status?: 'REQUESTED' | 'CONFIRMED' | 'CHECKED_IN' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED' | 'NO_SHOW' | undefined;
+    from?: string | undefined;
+    to?: string | undefined;
+    doctorId?: string | undefined;
+    patientId?: string | undefined;
+  },
+  pagination: Pagination,
+) {
+  const where: Prisma.AppointmentWhereInput = {
+    ...(filters.status ? { status: filters.status } : {}),
+    ...(filters.doctorId ? { doctorId: filters.doctorId } : {}),
+    ...(filters.patientId ? { patientId: filters.patientId } : {}),
+    ...(filters.from || filters.to
+      ? { startsAt: { ...(filters.from ? { gte: new Date(filters.from) } : {}), ...(filters.to ? { lte: new Date(filters.to) } : {}) } }
+      : {}),
+  };
+  const [items, total] = await Promise.all([
+    prisma.appointment.findMany({ where, select: adminAppointmentSelect, orderBy: { startsAt: 'desc' }, ...toSkipTake(pagination) }),
+    prisma.appointment.count({ where }),
+  ]);
+  return paginated(items, total, pagination);
+}
+
+export async function getAppointment(id: string) {
+  const appt = await prisma.appointment.findUnique({
+    where: { id },
+    select: { ...adminAppointmentSelect, supportTickets: { select: { id: true, subject: true, status: true, createdAt: true } } },
+  });
+  if (!appt) throw AppError.notFound('Appointment');
+  return appt;
+}

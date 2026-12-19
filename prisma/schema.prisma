@@ -171,12 +171,22 @@ enum AiSafetyStatus {
   EMERGENCY_ESCALATED
   REFUSED
   BLOCKED
+  /// Retrieval found no reliable approved source, so no answer was generated.
+  INSUFFICIENT_EVIDENCE
 }
 
 enum AiSourceStatus {
   DRAFT
   APPROVED
   RETIRED
+}
+
+enum PushStatus {
+  PENDING
+  SENDING
+  SENT
+  SKIPPED
+  FAILED
 }
 
 enum DevicePlatform {
@@ -207,6 +217,30 @@ enum TicketPriority {
   URGENT
 }
 
+enum TicketCategory {
+  ACCOUNT
+  APPOINTMENT
+  PAYMENT
+  TECHNICAL
+  MEDICAL_RECORD
+  PRIVACY
+  OTHER
+}
+
+enum DeletionRequestStatus {
+  PENDING
+  CANCELLED
+  COMPLETED
+  REJECTED
+}
+
+enum AiReviewOutcome {
+  NO_ISSUE
+  CONTENT_ISSUE
+  SAFETY_ISSUE
+  RED_FLAG_FALSE_POSITIVE
+}
+
 // ─────────────────────── Identity & access ───────────────────────
 
 model User {
@@ -221,6 +255,13 @@ model User {
   failedLoginAttempts Int        @default(0)
   lockedUntil         DateTime?
   lastLoginAt         DateTime?
+  /// TOTP secret, AES-256-GCM encrypted ("v1:iv:tag:ciphertext"). Set once MFA is enabled.
+  mfaSecretEnc        String?    @db.VarChar(255)
+  /// Secret waiting for the first code during setup.
+  mfaPendingSecretEnc String?    @db.VarChar(255)
+  mfaEnabledAt        DateTime?
+  /// Last accepted TOTP time step, so a code cannot be replayed.
+  mfaLastUsedStep     Int?
   createdAt           DateTime   @default(now())
   updatedAt           DateTime   @updatedAt
 
@@ -228,19 +269,28 @@ model User {
   sessions              RefreshSession[]
   patientProfile        PatientProfile?
   doctorProfile         DoctorProfile?
-  verificationsReviewed DoctorVerification[] @relation("VerificationReviewer")
-  uploadedRecords       MedicalRecord[]      @relation("RecordUploader")
-  recordSharesReceived  RecordShare[]        @relation("ShareRecipient")
-  extractionsReviewed   RecordExtraction[]   @relation("ExtractionReviewer")
-  consentsReceived      PatientConsent[]     @relation("ConsentGrantee")
+  verificationsReviewed DoctorVerification[]     @relation("VerificationReviewer")
+  uploadedRecords       MedicalRecord[]          @relation("RecordUploader")
+  recordSharesReceived  RecordShare[]            @relation("ShareRecipient")
+  extractionsReviewed   RecordExtraction[]       @relation("ExtractionReviewer")
+  consentsReceived      PatientConsent[]         @relation("ConsentGrantee")
   consultationNotes     ConsultationNote[]
   aiFeedback            AiFeedback[]
   aiAuditEvents         AiAuditEvent[]
-  aiSourcesReviewed     AiSource[]           @relation("SourceReviewer")
+  aiSourcesReviewed     AiSource[]               @relation("SourceReviewer")
   notifications         Notification[]
   deviceTokens          DeviceToken[]
+  notificationPrefs     NotificationPreference?
+  supportTickets        SupportTicket[]          @relation("TicketRequester")
+  ticketsAssigned       SupportTicket[]          @relation("TicketAssignee")
+  ticketMessages        SupportTicketMessage[]
+  aiReviews             AiSafetyReview[]
+  mfaRecoveryCodes      MfaRecoveryCode[]
+  deletionRequests      AccountDeletionRequest[] @relation("DeletionRequester")
+  deletionsProcessed    AccountDeletionRequest[] @relation("DeletionProcessor")
+  flagsUpdated          FeatureFlag[]
+  metricsRecorded       HealthMetric[]           @relation("MetricRecorder")
   auditLogs             AuditLog[]
-  supportTickets        SupportTicket[]
 
   @@map("users")
 }
@@ -257,16 +307,18 @@ model UserRole {
 }
 
 model RefreshSession {
-  id         String    @id @default(uuid()) @db.Char(36)
-  userId     String    @db.Char(36)
-  tokenHash  String    @unique @db.Char(64)
-  deviceInfo String?   @db.VarChar(255)
-  ipHash     String?   @db.Char(64)
-  expiresAt  DateTime
-  revokedAt  DateTime?
-  replacedBy String?   @db.Char(36)
-  createdAt  DateTime  @default(now())
-  lastUsedAt DateTime  @default(now())
+  id            String    @id @default(uuid()) @db.Char(36)
+  userId        String    @db.Char(36)
+  tokenHash     String    @unique @db.Char(64)
+  deviceInfo    String?   @db.VarChar(255)
+  ipHash        String?   @db.Char(64)
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  replacedBy    String?   @db.Char(36)
+  /// Set when this sign-in passed a second factor (carried over on refresh).
+  mfaVerifiedAt DateTime?
+  createdAt     DateTime  @default(now())
+  lastUsedAt    DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -568,12 +620,13 @@ model Appointment {
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @updatedAt
 
-  patient      PatientProfile   @relation(fields: [patientId], references: [id])
-  doctor       DoctorProfile    @relation(fields: [doctorId], references: [id])
-  clinic       Clinic?          @relation(fields: [clinicId], references: [id])
-  slot         AppointmentSlot? @relation(fields: [slotId], references: [id])
-  consultation Consultation?
-  payments     Payment[]
+  patient        PatientProfile   @relation(fields: [patientId], references: [id])
+  doctor         DoctorProfile    @relation(fields: [doctorId], references: [id])
+  clinic         Clinic?          @relation(fields: [clinicId], references: [id])
+  slot           AppointmentSlot? @relation(fields: [slotId], references: [id])
+  consultation   Consultation?
+  payments       Payment[]
+  supportTickets SupportTicket[]
 
   @@index([patientId, startsAt])
   @@index([doctorId, startsAt])
@@ -744,20 +797,28 @@ model PrescriptionItem {
 }
 
 model MedicationReminder {
-  id                 String  @id @default(uuid()) @db.Char(36)
-  patientId          String  @db.Char(36)
-  prescriptionItemId String? @db.Char(36)
-  label              String  @db.VarChar(200)
+  id                 String    @id @default(uuid()) @db.Char(36)
+  patientId          String    @db.Char(36)
+  prescriptionItemId String?   @db.Char(36)
+  label              String    @db.VarChar(200)
   /// Local wall-clock time "HH:mm" in `timezone`
-  reminderTime       String  @db.VarChar(5)
-  timezone           String  @default("Asia/Dhaka") @db.VarChar(64)
-  enabled            Boolean @default(true)
+  reminderTime       String    @db.VarChar(5)
+  timezone           String    @default("Asia/Dhaka") @db.VarChar(64)
+  enabled            Boolean   @default(true)
+  /// First and last local dates with a dose (inclusive). Null = no limit.
+  startDate          DateTime? @db.Date
+  endDate            DateTime? @db.Date
+  /// UTC time of the next dose to notify about. Null when disabled or finished.
+  nextDoseAt         DateTime?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @default(now()) @updatedAt
 
   patient          PatientProfile    @relation(fields: [patientId], references: [id], onDelete: Cascade)
-  prescriptionItem PrescriptionItem? @relation(fields: [prescriptionItemId], references: [id])
+  prescriptionItem PrescriptionItem? @relation(fields: [prescriptionItemId], references: [id], onDelete: SetNull)
   logs             MedicationLog[]
 
   @@index([patientId, enabled])
+  @@index([enabled, nextDoseAt])
   @@map("medication_reminders")
 }
 
@@ -770,27 +831,35 @@ model MedicationLog {
 
   reminder MedicationReminder @relation(fields: [reminderId], references: [id], onDelete: Cascade)
 
-  @@index([reminderId, scheduledAt])
+  @@unique([reminderId, scheduledAt])
   @@map("medication_logs")
 }
 
 // ───────────────────────── Health metrics ─────────────────────────
 
 model HealthMetric {
-  id         String     @id @default(uuid()) @db.Char(36)
-  patientId  String     @db.Char(36)
-  metricType String     @db.VarChar(50)
-  value      Decimal    @db.Decimal(10, 3)
+  id           String     @id @default(uuid()) @db.Char(36)
+  patientId    String     @db.Char(36)
+  metricType   String     @db.VarChar(50)
+  value        Decimal    @db.Decimal(10, 3)
   /// Second value for paired metrics such as blood pressure (diastolic).
-  value2     Decimal?   @db.Decimal(10, 3)
-  unit       String     @db.VarChar(20)
-  measuredAt DateTime
-  source     DataSource @default(PATIENT_REPORTED)
-  notes      String?    @db.VarChar(500)
-  createdAt  DateTime   @default(now())
+  value2       Decimal?   @db.Decimal(10, 3)
+  unit         String     @db.VarChar(20)
+  measuredAt   DateTime
+  source       DataSource @default(PATIENT_REPORTED)
+  /// Glucose timing: FASTING, BEFORE_MEAL, AFTER_MEAL, RANDOM, BEDTIME.
+  context      String?    @db.VarChar(30)
+  notes        String?    @db.VarChar(500)
+  /// Client-generated id, so an offline retry does not create a duplicate.
+  clientRef    String?    @db.Char(36)
+  /// User who entered it: the patient, or the clinician for CLINICIAN_ENTERED.
+  recordedById String?    @db.Char(36)
+  createdAt    DateTime   @default(now())
 
-  patient PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  patient    PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  recordedBy User?          @relation("MetricRecorder", fields: [recordedById], references: [id], onDelete: SetNull)
 
+  @@unique([patientId, clientRef])
   @@index([patientId, metricType, measuredAt])
   @@map("health_metrics")
 }
@@ -821,34 +890,64 @@ model AiMessage {
   safetyStatus   AiSafetyStatus @default(OK)
   modelVersion   String?        @db.VarChar(100)
   promptVersion  String?        @db.VarChar(50)
-  /// IDs of ai_sources chunks actually retrieved for this answer.
+  /// IDs of ai_source_chunks actually retrieved for this answer.
   sourceIds      Json?
+  /// Verified citations shown to the user: [{ sourceId, chunkId, quote }].
+  citations      Json?
+  /// answer | refuse | emergency | insufficient | clarify
+  kind           String?        @db.VarChar(20)
+  latencyMs      Int?
+  inputTokens    Int?
+  outputTokens   Int?
   createdAt      DateTime       @default(now())
 
-  conversation AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  conversation AiConversation  @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   feedback     AiFeedback[]
+  review       AiSafetyReview?
 
   @@index([conversationId, createdAt])
   @@map("ai_messages")
 }
 
 model AiSource {
-  id           String         @id @default(uuid()) @db.Char(36)
-  title        String         @db.VarChar(255)
-  publisher    String?        @db.VarChar(200)
-  sourceUrl    String?        @db.VarChar(500)
-  license      String?        @db.VarChar(100)
-  language     Language       @default(EN)
-  reviewedById String?        @db.Char(36)
-  reviewedAt   DateTime?
-  version      String?        @db.VarChar(50)
-  status       AiSourceStatus @default(DRAFT)
-  createdAt    DateTime       @default(now())
+  id               String         @id @default(uuid()) @db.Char(36)
+  title            String         @db.VarChar(255)
+  publisher        String?        @db.VarChar(200)
+  sourceUrl        String?        @db.VarChar(500)
+  license          String?        @db.VarChar(100)
+  language         Language       @default(EN)
+  reviewedById     String?        @db.Char(36)
+  reviewedAt       DateTime?
+  version          String?        @db.VarChar(50)
+  status           AiSourceStatus @default(DRAFT)
+  /// Name and qualification of the clinician who reviewed the content.
+  clinicalReviewer String?        @db.VarChar(200)
+  reviewNotes      String?        @db.Text
+  chunkCount       Int            @default(0)
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @default(now()) @updatedAt
 
-  reviewedBy User? @relation("SourceReviewer", fields: [reviewedById], references: [id])
+  reviewedBy User?           @relation("SourceReviewer", fields: [reviewedById], references: [id])
+  chunks     AiSourceChunk[]
 
   @@index([status])
   @@map("ai_sources")
+}
+
+/// A retrievable passage of an approved source. Embeddings, when added,
+/// live in the vector store keyed by this id.
+model AiSourceChunk {
+  id        String   @id @default(uuid()) @db.Char(36)
+  sourceId  String   @db.Char(36)
+  ordinal   Int
+  heading   String?  @db.VarChar(255)
+  content   String   @db.Text
+  createdAt DateTime @default(now())
+
+  source AiSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
+
+  @@unique([sourceId, ordinal])
+  @@map("ai_source_chunks")
 }
 
 model AiFeedback {
@@ -886,20 +985,44 @@ model AiAuditEvent {
 // ──────────────────────────── Platform ────────────────────────────
 
 model Notification {
-  id           String    @id @default(uuid()) @db.Char(36)
-  userId       String    @db.Char(36)
-  type         String    @db.VarChar(50)
+  id                String     @id @default(uuid()) @db.Char(36)
+  userId            String     @db.Char(36)
+  type              String     @db.VarChar(50)
   /// Generic, lock-screen-safe text. Never put diagnoses or medication here.
-  title        String    @db.VarChar(200)
-  bodyTemplate String    @db.VarChar(500)
-  data         Json?
-  readAt       DateTime?
-  createdAt    DateTime  @default(now())
+  title             String     @db.VarChar(200)
+  bodyTemplate      String     @db.VarChar(500)
+  data              Json?
+  readAt            DateTime?
+  createdAt         DateTime   @default(now())
+  /// Set by scheduled jobs so a reminder is created once, even with several workers.
+  dedupeKey         String?    @unique @db.VarChar(150)
+  pushStatus        PushStatus @default(PENDING)
+  pushAttempts      Int        @default(0)
+  /// Next attempt time, and the lease end while SENDING.
+  pushNextAttemptAt DateTime?
+  pushClaim         String?    @db.Char(36)
+  pushedAt          DateTime?
+  pushError         String?    @db.VarChar(255)
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([userId, readAt])
+  @@index([pushStatus, pushNextAttemptAt])
   @@map("notifications")
+}
+
+/// Push preferences. In-app notifications are always kept; security alerts are always pushed.
+model NotificationPreference {
+  userId               String   @id @db.Char(36)
+  appointmentReminders Boolean  @default(true)
+  medicationReminders  Boolean  @default(true)
+  /// Appointment changes, prescriptions, shared documents.
+  careUpdates          Boolean  @default(true)
+  updatedAt            DateTime @default(now()) @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("notification_preferences")
 }
 
 model DeviceToken {
@@ -909,10 +1032,11 @@ model DeviceToken {
   platform   DevicePlatform
   lastSeenAt DateTime       @default(now())
   revokedAt  DateTime?
+  createdAt  DateTime       @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([userId])
+  @@index([userId, revokedAt])
   @@map("device_tokens")
 }
 
@@ -954,17 +1078,112 @@ model AuditLog {
 }
 
 model SupportTicket {
-  id        String         @id @default(uuid()) @db.Char(36)
-  userId    String         @db.Char(36)
-  subject   String         @db.VarChar(200)
-  body      String         @db.Text
-  status    TicketStatus   @default(OPEN)
-  priority  TicketPriority @default(MEDIUM)
-  createdAt DateTime       @default(now())
-  updatedAt DateTime       @updatedAt
+  id              String         @id @default(uuid()) @db.Char(36)
+  userId          String         @db.Char(36)
+  category        TicketCategory @default(OTHER)
+  subject         String         @db.VarChar(200)
+  body            String         @db.Text
+  status          TicketStatus   @default(OPEN)
+  priority        TicketPriority @default(MEDIUM)
+  assignedToId    String?        @db.Char(36)
+  /// For appointment disputes: the user's own appointment.
+  appointmentId   String?        @db.Char(36)
+  firstResponseAt DateTime?
+  resolvedAt      DateTime?
+  closedAt        DateTime?
+  lastActivityAt  DateTime       @default(now())
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
 
-  user User @relation(fields: [userId], references: [id])
+  user        User                   @relation("TicketRequester", fields: [userId], references: [id], onDelete: Cascade)
+  assignedTo  User?                  @relation("TicketAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  appointment Appointment?           @relation(fields: [appointmentId], references: [id], onDelete: SetNull)
+  messages    SupportTicketMessage[]
 
   @@index([status, priority])
+  @@index([userId, createdAt])
+  @@index([assignedToId, status])
   @@map("support_tickets")
+}
+
+model SupportTicketMessage {
+  id        String   @id @default(uuid()) @db.Char(36)
+  ticketId  String   @db.Char(36)
+  authorId  String?  @db.Char(36)
+  /// true when written by support staff (not the requester).
+  fromStaff Boolean  @default(false)
+  /// Internal notes are visible to staff only.
+  internal  Boolean  @default(false)
+  body      String   @db.Text
+  createdAt DateTime @default(now())
+
+  ticket SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  author User?         @relation(fields: [authorId], references: [id], onDelete: SetNull)
+
+  @@index([ticketId, createdAt])
+  @@map("support_ticket_messages")
+}
+
+/// Runtime switches. Known keys have code defaults; admins may add client-only flags.
+model FeatureFlag {
+  key           String   @id @db.VarChar(64)
+  enabled       Boolean
+  description   String?  @db.VarChar(255)
+  /// Returned by the public /config endpoint for the apps.
+  clientVisible Boolean  @default(true)
+  updatedById   String?  @db.Char(36)
+  updatedAt     DateTime @default(now()) @updatedAt
+
+  updatedBy User? @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+
+  @@map("feature_flags")
+}
+
+/// Human review of an AI answer (flagged by feedback or safety status).
+model AiSafetyReview {
+  id         String          @id @default(uuid()) @db.Char(36)
+  messageId  String          @unique @db.Char(36)
+  reviewerId String?         @db.Char(36)
+  outcome    AiReviewOutcome
+  notes      String?         @db.Text
+  createdAt  DateTime        @default(now())
+  updatedAt  DateTime        @default(now()) @updatedAt
+
+  message  AiMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  reviewer User?     @relation(fields: [reviewerId], references: [id], onDelete: SetNull)
+
+  @@index([outcome])
+  @@map("ai_safety_reviews")
+}
+
+model MfaRecoveryCode {
+  id        String    @id @default(uuid()) @db.Char(36)
+  userId    String    @db.Char(36)
+  /// HMAC of the code; the code itself is shown once.
+  codeHash  String    @unique @db.Char(64)
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("mfa_recovery_codes")
+}
+
+model AccountDeletionRequest {
+  id            String                @id @default(uuid()) @db.Char(36)
+  userId        String                @db.Char(36)
+  status        DeletionRequestStatus @default(PENDING)
+  reason        String?               @db.VarChar(500)
+  requestedAt   DateTime              @default(now())
+  processedById String?               @db.Char(36)
+  processedAt   DateTime?
+  notes         String?               @db.Text
+
+  user        User  @relation("DeletionRequester", fields: [userId], references: [id], onDelete: Cascade)
+  processedBy User? @relation("DeletionProcessor", fields: [processedById], references: [id], onDelete: SetNull)
+
+  @@index([status, requestedAt])
+  @@index([userId, status])
+  @@map("account_deletion_requests")
 }

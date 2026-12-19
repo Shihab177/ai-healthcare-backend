@@ -6,6 +6,30 @@ import { RoleName } from '../../generated/prisma/enums.js';
 
 const ISSUER = 'ai-healthcare-api';
 const AUDIENCE = 'ai-healthcare-clients';
+/** A different audience, so an MFA challenge token can never be used as an access token. */
+const MFA_AUDIENCE = 'ai-healthcare-mfa';
+export const MFA_TOKEN_TTL_SECONDS = 300;
+
+/** Proves the password step passed; exchanged for tokens with a second-factor code. */
+export function signMfaToken(userId: string): string {
+  return jwt.sign({ purpose: 'mfa' }, env.JWT_ACCESS_SECRET, {
+    algorithm: 'HS256',
+    subject: userId,
+    issuer: ISSUER,
+    audience: MFA_AUDIENCE,
+    expiresIn: MFA_TOKEN_TTL_SECONDS,
+  });
+}
+
+export function verifyMfaToken(token: string): string {
+  try {
+    const payload = jwt.verify(token, env.JWT_ACCESS_SECRET, { algorithms: ['HS256'], issuer: ISSUER, audience: MFA_AUDIENCE });
+    if (typeof payload === 'string' || payload.purpose !== 'mfa' || !payload.sub) throw new Error('bad payload');
+    return payload.sub;
+  } catch {
+    throw AppError.unauthorized('The sign-in step expired. Please sign in again', 'MFA_TOKEN_INVALID');
+  }
+}
 
 export interface AccessTokenClaims {
   sub: string;

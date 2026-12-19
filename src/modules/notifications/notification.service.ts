@@ -7,7 +7,7 @@ import type { Prisma } from '../../generated/prisma/client.js';
  * In-app notifications. Title and body must be safe to show on a locked
  * screen: no diagnosis, medication, specialty or doctor names. Details go in
  * `data` (ids only) and are fetched after the user opens the app.
- * Push delivery (FCM/APNs) will read from this table in a later phase.
+ * Every new row is also a push outbox entry (see push-dispatcher.ts).
  */
 export async function notify(
   tx: Tx,
@@ -22,14 +22,31 @@ export async function notify(
   });
 }
 
+const publicSelect = {
+  id: true,
+  type: true,
+  title: true,
+  bodyTemplate: true,
+  data: true,
+  readAt: true,
+  createdAt: true,
+} as const;
+
 export async function listNotifications(userId: string, unreadOnly: boolean, pagination: Pagination) {
   const where: Prisma.NotificationWhereInput = { userId, ...(unreadOnly ? { readAt: null } : {}) };
   const [items, total, unread] = await Promise.all([
-    prisma.notification.findMany({ where, orderBy: { createdAt: 'desc' }, ...toSkipTake(pagination) }),
+    prisma.notification.findMany({ where, select: publicSelect, orderBy: { createdAt: 'desc' }, ...toSkipTake(pagination) }),
     prisma.notification.count({ where }),
     prisma.notification.count({ where: { userId, readAt: null } }),
   ]);
-  return { ...paginated(items, total, pagination), unread };
+  return {
+    ...paginated(
+      items.map(({ bodyTemplate, ...n }) => ({ ...n, body: bodyTemplate })),
+      total,
+      pagination,
+    ),
+    unread,
+  };
 }
 
 export async function markRead(userId: string, id: string) {

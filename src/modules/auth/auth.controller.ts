@@ -5,10 +5,15 @@ import { uuidParam } from '../../common/validation/common.schema.js';
 import { env, isProduction } from '../../config/env.js';
 import { requireAuth } from '../../middlewares/authenticate.js';
 import * as authService from './auth.service.js';
+import * as mfaService from './mfa.service.js';
 import {
   changePasswordSchema,
   forgotPasswordSchema,
   loginSchema,
+  mfaDisableSchema,
+  mfaEnableSchema,
+  mfaRegenerateSchema,
+  mfaVerifySchema,
   refreshSchema,
   registerSchema,
   resendOtpSchema,
@@ -63,8 +68,12 @@ export async function resendOtp(req: Request, res: Response) {
 
 export async function login(req: Request, res: Response) {
   const body = parse(loginSchema, req.body);
-  const tokens = await authService.login(body.identifier, body.password, ctx(req, body.deviceInfo));
-  sendTokens(res, tokens);
+  const result = await authService.login(body.identifier, body.password, ctx(req, body.deviceInfo));
+  if (result.mfaRequired) {
+    res.json({ success: true, data: { mfaRequired: true, mfaToken: result.mfaToken, expiresIn: result.expiresIn } });
+    return;
+  }
+  sendTokens(res, result.tokens);
 }
 
 export async function refresh(req: Request, res: Response) {
@@ -123,4 +132,51 @@ export async function changePassword(req: Request, res: Response) {
 export async function me(req: Request, res: Response) {
   const auth = requireAuth(req);
   res.json({ success: true, data: await authService.getMe(auth.userId) });
+}
+
+// ---- Two-factor sign-in ----------------------------------------------------
+
+export async function mfaVerify(req: Request, res: Response) {
+  const body = parse(mfaVerifySchema, req.body);
+  const result = await mfaService.verifyLogin(body.mfaToken, body.code, ctx(req, body.deviceInfo));
+  res.cookie(REFRESH_COOKIE, result.tokens.refreshToken, refreshCookieOptions);
+  res.json({
+    success: true,
+    data: { ...result.tokens, ...(result.recoveryCodesRemaining !== undefined ? { recoveryCodesRemaining: result.recoveryCodesRemaining } : {}) },
+  });
+}
+
+export async function mfaStatus(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  res.json({ success: true, data: { ...(await mfaService.status(auth.userId)), sessionVerified: auth.mfa } });
+}
+
+export async function mfaSetup(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ success: true, data: await mfaService.startSetup(auth.userId) });
+}
+
+export async function mfaEnable(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const body = parse(mfaEnableSchema, req.body);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    success: true,
+    data: await mfaService.enable(auth.userId, auth.sessionId, body.code, req.ip),
+    message: 'Two-factor sign-in is on. Save these recovery codes somewhere safe: they are shown only once',
+  });
+}
+
+export async function mfaDisable(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const body = parse(mfaDisableSchema, req.body);
+  res.json({ success: true, data: await mfaService.disable(auth.userId, body.password, body.code, req.ip) });
+}
+
+export async function mfaRegenerate(req: Request, res: Response) {
+  const auth = requireAuth(req);
+  const body = parse(mfaRegenerateSchema, req.body);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ success: true, data: await mfaService.regenerateRecoveryCodes(auth.userId, body.code, req.ip) });
 }

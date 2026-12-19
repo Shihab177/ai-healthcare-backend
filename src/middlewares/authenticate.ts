@@ -19,7 +19,7 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
 
   const session = await prisma.refreshSession.findUnique({
     where: { id: claims.sid },
-    select: { userId: true, revokedAt: true, expiresAt: true, user: { select: { status: true } } },
+    select: { userId: true, revokedAt: true, expiresAt: true, mfaVerifiedAt: true, user: { select: { status: true } } },
   });
 
   if (
@@ -32,7 +32,7 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
     throw AppError.unauthorized('Session is no longer valid', 'SESSION_INVALID');
   }
 
-  req.auth = { userId: claims.sub, sessionId: claims.sid, roles: claims.roles };
+  req.auth = { userId: claims.sub, sessionId: claims.sid, roles: claims.roles, mfa: session.mfaVerifiedAt !== null };
   next();
 }
 
