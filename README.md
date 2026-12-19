@@ -92,6 +92,9 @@ prisma/schema.prisma        Full data model from the plan (section 8)
 
 All responses look like `{ success, data }` or `{ success: false, error: { code, message, details? } }`.
 
+**Postman:** import `postman/AI-Healthcare-API.postman_collection.json`. Set `adminPassword` and the
+test emails in the collection variables; tokens and ids are saved automatically as you go.
+
 **Auth** `/api/v1/auth`: `POST register`, `verify-otp`, `resend-otp`, `login`,
 `refresh`, `forgot-password`, `reset-password`; authenticated: `GET me`,
 `POST logout`, `logout-all`, `change-password`, `GET sessions`, `DELETE sessions/:id`;
