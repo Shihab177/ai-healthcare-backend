@@ -1,0 +1,16 @@
+node_modules
+dist
+coverage
+uploads-temp/*
+!uploads-temp/.gitkeep
+
+# Keep environment variables out of version control
+.env
+.env.*
+!.env.example
+
+# Generated Prisma client
+/src/generated/prisma
+
+*.log
+storage-dev/

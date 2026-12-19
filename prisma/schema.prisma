@@ -1,0 +1,970 @@
+// AI Healthcare backend — Prisma schema (MySQL 8)
+// Logical starting model from the product plan (section 8). Review with
+// security and clinical stakeholders before production migrations.
+//
+// Conventions:
+// - UUID primary keys (CHAR(36)) for every externally exposed record.
+// - All DateTime values are stored in UTC.
+// - Patient-owned data references PatientProfile.id; doctor-owned data
+//   references DoctorProfile.id.
+
+generator client {
+  provider            = "prisma-client"
+  output              = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "mysql"
+}
+
+// ───────────────────────────── Enums ─────────────────────────────
+
+enum RoleName {
+  PATIENT
+  DOCTOR
+  ADMIN
+  SUPPORT
+}
+
+enum UserStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+  DEACTIVATED
+}
+
+enum OtpPurpose {
+  REGISTRATION
+  PASSWORD_RESET
+  LOGIN_MFA
+  CONTACT_CHANGE
+}
+
+enum DoctorVerificationStatus {
+  NOT_SUBMITTED
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum Language {
+  EN
+  BN
+}
+
+enum DataSource {
+  PATIENT_REPORTED
+  CLINICIAN_ENTERED
+  DEVICE
+  IMPORTED
+}
+
+enum ConditionStatus {
+  ACTIVE
+  RESOLVED
+  UNKNOWN
+}
+
+enum AllergySeverity {
+  MILD
+  MODERATE
+  SEVERE
+  UNKNOWN
+}
+
+enum MedicationStatus {
+  ACTIVE
+  STOPPED
+  COMPLETED
+}
+
+enum ConsentStatus {
+  GRANTED
+  REVOKED
+}
+
+enum ClinicStatus {
+  ACTIVE
+  INACTIVE
+}
+
+enum AppointmentType {
+  IN_PERSON
+  ONLINE
+}
+
+enum AppointmentStatus {
+  REQUESTED
+  CONFIRMED
+  CHECKED_IN
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+  NO_SHOW
+}
+
+enum SlotStatus {
+  AVAILABLE
+  HELD
+  BOOKED
+  BLOCKED
+}
+
+enum ConsultationStatus {
+  SCHEDULED
+  IN_PROGRESS
+  COMPLETED
+  CANCELLED
+}
+
+enum RecordType {
+  LAB_REPORT
+  IMAGING_REPORT
+  PRESCRIPTION
+  DISCHARGE_SUMMARY
+  OTHER
+}
+
+enum RecordStatus {
+  PENDING_UPLOAD
+  PENDING_SCAN
+  AVAILABLE
+  QUARANTINED
+  DELETED
+}
+
+enum ExtractionStatus {
+  PENDING
+  PROCESSING
+  NEEDS_REVIEW
+  COMPLETED
+  FAILED
+}
+
+enum PrescriptionStatus {
+  DRAFT
+  ISSUED
+  CANCELLED
+}
+
+enum MedicationLogStatus {
+  TAKEN
+  SKIPPED
+  MISSED
+}
+
+enum ConversationStatus {
+  ACTIVE
+  ARCHIVED
+}
+
+enum AiMessageRole {
+  USER
+  ASSISTANT
+  SYSTEM
+}
+
+enum AiSafetyStatus {
+  OK
+  EMERGENCY_ESCALATED
+  REFUSED
+  BLOCKED
+}
+
+enum AiSourceStatus {
+  DRAFT
+  APPROVED
+  RETIRED
+}
+
+enum DevicePlatform {
+  IOS
+  ANDROID
+  WEB
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+  CANCELLED
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+// ─────────────────────── Identity & access ───────────────────────
+
+model User {
+  id                  String     @id @default(uuid()) @db.Char(36)
+  email               String?    @unique @db.VarChar(255)
+  phone               String?    @unique @db.VarChar(20)
+  passwordHash        String     @db.VarChar(255)
+  fullName            String     @db.VarChar(150)
+  status              UserStatus @default(PENDING_VERIFICATION)
+  emailVerifiedAt     DateTime?
+  phoneVerifiedAt     DateTime?
+  failedLoginAttempts Int        @default(0)
+  lockedUntil         DateTime?
+  lastLoginAt         DateTime?
+  createdAt           DateTime   @default(now())
+  updatedAt           DateTime   @updatedAt
+
+  roles                 UserRole[]
+  sessions              RefreshSession[]
+  patientProfile        PatientProfile?
+  doctorProfile         DoctorProfile?
+  verificationsReviewed DoctorVerification[] @relation("VerificationReviewer")
+  uploadedRecords       MedicalRecord[]      @relation("RecordUploader")
+  recordSharesReceived  RecordShare[]        @relation("ShareRecipient")
+  extractionsReviewed   RecordExtraction[]   @relation("ExtractionReviewer")
+  consentsReceived      PatientConsent[]     @relation("ConsentGrantee")
+  consultationNotes     ConsultationNote[]
+  aiFeedback            AiFeedback[]
+  aiAuditEvents         AiAuditEvent[]
+  aiSourcesReviewed     AiSource[]           @relation("SourceReviewer")
+  notifications         Notification[]
+  deviceTokens          DeviceToken[]
+  auditLogs             AuditLog[]
+  supportTickets        SupportTicket[]
+
+  @@map("users")
+}
+
+model UserRole {
+  userId    String   @db.Char(36)
+  role      RoleName
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, role])
+  @@map("user_roles")
+}
+
+model RefreshSession {
+  id         String    @id @default(uuid()) @db.Char(36)
+  userId     String    @db.Char(36)
+  tokenHash  String    @unique @db.Char(64)
+  deviceInfo String?   @db.VarChar(255)
+  ipHash     String?   @db.Char(64)
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  replacedBy String?   @db.Char(36)
+  createdAt  DateTime  @default(now())
+  lastUsedAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, revokedAt])
+  @@map("refresh_sessions")
+}
+
+model OtpVerification {
+  id          String     @id @default(uuid()) @db.Char(36)
+  destination String     @db.VarChar(255)
+  purpose     OtpPurpose
+  codeHash    String     @db.Char(64)
+  expiresAt   DateTime
+  attempts    Int        @default(0)
+  consumedAt  DateTime?
+  createdAt   DateTime   @default(now())
+
+  @@index([destination, purpose, createdAt])
+  @@map("otp_verifications")
+}
+
+model DoctorVerification {
+  id             String                   @id @default(uuid()) @db.Char(36)
+  doctorId       String                   @db.Char(36)
+  credentialType String                   @db.VarChar(100)
+  credentialRef  String?                  @db.VarChar(255)
+  status         DoctorVerificationStatus @default(PENDING)
+  reviewerId     String?                  @db.Char(36)
+  reviewNotes    String?                  @db.Text
+  reviewedAt     DateTime?
+  createdAt      DateTime                 @default(now())
+
+  doctor   DoctorProfile @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  reviewer User?         @relation("VerificationReviewer", fields: [reviewerId], references: [id])
+
+  @@index([status, createdAt])
+  @@map("doctor_verifications")
+}
+
+// ─────────────────────────── Patient ────────────────────────────
+
+model PatientProfile {
+  id                    String    @id @default(uuid()) @db.Char(36)
+  userId                String    @unique @db.Char(36)
+  dateOfBirth           DateTime? @db.Date
+  sex                   String?   @db.VarChar(30)
+  preferredLanguage     Language  @default(EN)
+  addressLine           String?   @db.VarChar(255)
+  city                  String?   @db.VarChar(100)
+  country               String?   @db.VarChar(2)
+  emergencyContactName  String?   @db.VarChar(150)
+  emergencyContactPhone String?   @db.VarChar(20)
+  /// Patient-provided; treat as unverified unless bloodGroupVerified is true.
+  bloodGroup            String?   @db.VarChar(5)
+  bloodGroupVerified    Boolean   @default(false)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  conditions          PatientCondition[]
+  allergies           PatientAllergy[]
+  medications         PatientMedication[]
+  consents            PatientConsent[]
+  appointments        Appointment[]
+  medicalRecords      MedicalRecord[]
+  prescriptions       Prescription[]
+  medicationReminders MedicationReminder[]
+  healthMetrics       HealthMetric[]
+  aiConversations     AiConversation[]
+
+  @@map("patient_profiles")
+}
+
+model PatientCondition {
+  id            String          @id @default(uuid()) @db.Char(36)
+  patientId     String          @db.Char(36)
+  conditionName String          @db.VarChar(200)
+  status        ConditionStatus @default(UNKNOWN)
+  source        DataSource      @default(PATIENT_REPORTED)
+  recordedAt    DateTime        @default(now())
+
+  patient PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([patientId])
+  @@map("patient_conditions")
+}
+
+model PatientAllergy {
+  id         String          @id @default(uuid()) @db.Char(36)
+  patientId  String          @db.Char(36)
+  allergen   String          @db.VarChar(200)
+  reaction   String?         @db.VarChar(255)
+  severity   AllergySeverity @default(UNKNOWN)
+  source     DataSource      @default(PATIENT_REPORTED)
+  recordedAt DateTime        @default(now())
+
+  patient PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([patientId])
+  @@map("patient_allergies")
+}
+
+model PatientMedication {
+  id             String           @id @default(uuid()) @db.Char(36)
+  patientId      String           @db.Char(36)
+  medicationName String           @db.VarChar(200)
+  strength       String?          @db.VarChar(100)
+  instructions   String?          @db.Text
+  startDate      DateTime?        @db.Date
+  endDate        DateTime?        @db.Date
+  status         MedicationStatus @default(ACTIVE)
+  source         DataSource       @default(PATIENT_REPORTED)
+
+  patient PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([patientId, status])
+  @@map("patient_medications")
+}
+
+model PatientConsent {
+  id        String        @id @default(uuid()) @db.Char(36)
+  patientId String        @db.Char(36)
+  purpose   String        @db.VarChar(100)
+  grantedTo String?       @db.Char(36)
+  status    ConsentStatus @default(GRANTED)
+  version   String?       @db.VarChar(20)
+  grantedAt DateTime      @default(now())
+  revokedAt DateTime?
+
+  patient PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  grantee User?          @relation("ConsentGrantee", fields: [grantedTo], references: [id])
+
+  @@index([patientId, status])
+  @@index([grantedTo, status])
+  @@map("patient_consents")
+}
+
+// ─────────────────────── Doctor & clinic ────────────────────────
+
+model DoctorProfile {
+  id                  String                   @id @default(uuid()) @db.Char(36)
+  userId              String                   @unique @db.Char(36)
+  registrationNumber  String?                  @unique @db.VarChar(100)
+  bio                 String?                  @db.Text
+  experienceYears     Int?
+  consultationFee     Decimal?                 @db.Decimal(10, 2)
+  currency            String                   @default("BDT") @db.VarChar(3)
+  languages           String?                  @db.VarChar(100)
+  verificationStatus  DoctorVerificationStatus @default(NOT_SUBMITTED)
+  /// When false, new bookings start as REQUESTED and the doctor must confirm.
+  autoConfirmBookings Boolean                  @default(true)
+  createdAt           DateTime                 @default(now())
+  updatedAt           DateTime                 @updatedAt
+
+  user          User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  verifications DoctorVerification[]
+  specialties   DoctorSpecialty[]
+  clinics       ClinicDoctor[]
+  availability  DoctorAvailability[]
+  timeOff       DoctorTimeOff[]
+  slots         AppointmentSlot[]
+  appointments  Appointment[]
+  prescriptions Prescription[]
+
+  @@index([verificationStatus])
+  @@map("doctor_profiles")
+}
+
+model Specialty {
+  id          String  @id @default(uuid()) @db.Char(36)
+  name        String  @unique @db.VarChar(100)
+  nameBn      String? @db.VarChar(100)
+  description String? @db.Text
+
+  doctors DoctorSpecialty[]
+
+  @@map("specialties")
+}
+
+model DoctorSpecialty {
+  doctorId    String @db.Char(36)
+  specialtyId String @db.Char(36)
+
+  doctor    DoctorProfile @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  specialty Specialty     @relation(fields: [specialtyId], references: [id], onDelete: Cascade)
+
+  @@id([doctorId, specialtyId])
+  @@index([specialtyId])
+  @@map("doctor_specialties")
+}
+
+model Clinic {
+  id        String       @id @default(uuid()) @db.Char(36)
+  name      String       @db.VarChar(200)
+  address   String?      @db.VarChar(255)
+  city      String?      @db.VarChar(100)
+  phone     String?      @db.VarChar(20)
+  status    ClinicStatus @default(ACTIVE)
+  createdAt DateTime     @default(now())
+
+  doctors      ClinicDoctor[]
+  appointments Appointment[]
+
+  @@map("clinics")
+}
+
+model ClinicDoctor {
+  clinicId String @db.Char(36)
+  doctorId String @db.Char(36)
+  role     String @default("CONSULTANT") @db.VarChar(50)
+
+  clinic Clinic        @relation(fields: [clinicId], references: [id], onDelete: Cascade)
+  doctor DoctorProfile @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+
+  @@id([clinicId, doctorId])
+  @@map("clinic_doctors")
+}
+
+// ──────────────────── Appointment & consultation ────────────────────
+
+model DoctorAvailability {
+  id          String @id @default(uuid()) @db.Char(36)
+  doctorId    String @db.Char(36)
+  /// 0 = Sunday … 6 = Saturday
+  weekday     Int    @db.TinyInt
+  /// Local wall-clock time "HH:mm" in `timezone`
+  startTime   String @db.VarChar(5)
+  endTime     String @db.VarChar(5)
+  timezone    String @default("Asia/Dhaka") @db.VarChar(64)
+  slotMinutes Int    @default(15) @db.SmallInt
+
+  doctor DoctorProfile @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+
+  @@index([doctorId, weekday])
+  @@map("doctor_availability")
+}
+
+/// Leave, holidays or any period when the doctor takes no bookings.
+model DoctorTimeOff {
+  id        String   @id @default(uuid()) @db.Char(36)
+  doctorId  String   @db.Char(36)
+  startsAt  DateTime
+  endsAt    DateTime
+  reason    String?  @db.VarChar(255)
+  createdAt DateTime @default(now())
+
+  doctor DoctorProfile @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+
+  @@index([doctorId, startsAt, endsAt])
+  @@map("doctor_time_off")
+}
+
+/// A slot row exists only once someone holds or books that time. Free times
+/// are computed from DoctorAvailability. The unique (doctorId, startsAt) key
+/// plus the version counter make double booking impossible.
+model AppointmentSlot {
+  id              String     @id @default(uuid()) @db.Char(36)
+  doctorId        String     @db.Char(36)
+  startsAt        DateTime
+  endsAt          DateTime
+  status          SlotStatus @default(AVAILABLE)
+  heldByPatientId String?    @db.Char(36)
+  heldUntil       DateTime?
+  /// Optimistic-locking counter to prevent double booking.
+  version         Int        @default(0)
+
+  doctor      DoctorProfile @relation(fields: [doctorId], references: [id], onDelete: Cascade)
+  appointment Appointment?
+
+  @@unique([doctorId, startsAt])
+  @@index([doctorId, status, startsAt])
+  @@index([heldByPatientId, status])
+  @@map("appointment_slots")
+}
+
+model Appointment {
+  id                 String            @id @default(uuid()) @db.Char(36)
+  patientId          String            @db.Char(36)
+  doctorId           String            @db.Char(36)
+  clinicId           String?           @db.Char(36)
+  /// Cleared when the appointment is cancelled so the slot can be rebooked.
+  slotId             String?           @unique @db.Char(36)
+  type               AppointmentType
+  status             AppointmentStatus @default(REQUESTED)
+  startsAt           DateTime
+  endsAt             DateTime
+  timezone           String            @default("Asia/Dhaka") @db.VarChar(64)
+  /// Fee snapshot at booking time.
+  feeAmount          Decimal?          @db.Decimal(10, 2)
+  currency           String            @default("BDT") @db.VarChar(3)
+  reason             String?           @db.Text
+  cancellationReason String?           @db.Text
+  cancelledById      String?           @db.Char(36)
+  cancelledAt        DateTime?
+  confirmedAt        DateTime?
+  checkedInAt        DateTime?
+  completedAt        DateTime?
+  rescheduleCount    Int               @default(0)
+  createdAt          DateTime          @default(now())
+  updatedAt          DateTime          @updatedAt
+
+  patient      PatientProfile   @relation(fields: [patientId], references: [id])
+  doctor       DoctorProfile    @relation(fields: [doctorId], references: [id])
+  clinic       Clinic?          @relation(fields: [clinicId], references: [id])
+  slot         AppointmentSlot? @relation(fields: [slotId], references: [id])
+  consultation Consultation?
+  payments     Payment[]
+
+  @@index([patientId, startsAt])
+  @@index([doctorId, startsAt])
+  @@index([patientId, status])
+  @@index([doctorId, status])
+  @@map("appointments")
+}
+
+model Consultation {
+  id            String             @id @default(uuid()) @db.Char(36)
+  appointmentId String             @unique @db.Char(36)
+  status        ConsultationStatus @default(SCHEDULED)
+  startedAt     DateTime?
+  endedAt       DateTime?
+
+  appointment   Appointment        @relation(fields: [appointmentId], references: [id])
+  notes         ConsultationNote[]
+  followUpPlans FollowUpPlan[]
+  prescriptions Prescription[]
+
+  @@map("consultations")
+}
+
+model ConsultationNote {
+  id             String   @id @default(uuid()) @db.Char(36)
+  consultationId String   @db.Char(36)
+  authorId       String   @db.Char(36)
+  note           String   @db.Text
+  createdAt      DateTime @default(now())
+
+  consultation Consultation @relation(fields: [consultationId], references: [id], onDelete: Cascade)
+  author       User         @relation(fields: [authorId], references: [id])
+
+  @@index([consultationId])
+  @@map("consultation_notes")
+}
+
+model FollowUpPlan {
+  id             String    @id @default(uuid()) @db.Char(36)
+  consultationId String    @db.Char(36)
+  instructions   String    @db.Text
+  dueAt          DateTime?
+
+  consultation Consultation @relation(fields: [consultationId], references: [id], onDelete: Cascade)
+
+  @@index([consultationId])
+  @@map("follow_up_plans")
+}
+
+// ──────────────────────── Medical records ────────────────────────
+
+model MedicalRecord {
+  id              String       @id @default(uuid()) @db.Char(36)
+  patientId       String       @db.Char(36)
+  uploadedById    String       @db.Char(36)
+  recordType      RecordType
+  title           String       @db.VarChar(200)
+  documentDate    DateTime?    @db.Date
+  issuingFacility String?      @db.VarChar(200)
+  storageProvider String       @default("cloudinary") @db.VarChar(30)
+  /// Private storage identifier — never a public URL.
+  storagePublicId String       @unique @db.VarChar(255)
+  resourceType    String       @db.VarChar(30)
+  /// Detected from file content after upload (declared value until then).
+  mimeType        String       @db.VarChar(100)
+  sizeBytes       Int
+  /// SHA-256 of the stored bytes.
+  checksum        String?      @db.Char(64)
+  originalName    String?      @db.VarChar(255)
+  status          RecordStatus @default(PENDING_UPLOAD)
+  /// Why the file was rejected, when status is QUARANTINED.
+  rejectReason    String?      @db.VarChar(255)
+  version         Int          @default(1)
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @default(now()) @updatedAt
+  deletedAt       DateTime?
+
+  patient     PatientProfile     @relation(fields: [patientId], references: [id])
+  uploadedBy  User               @relation("RecordUploader", fields: [uploadedById], references: [id])
+  shares      RecordShare[]
+  extractions RecordExtraction[]
+
+  @@index([patientId, recordType, createdAt])
+  @@index([patientId, status])
+  @@map("medical_records")
+}
+
+model RecordShare {
+  id               String    @id @default(uuid()) @db.Char(36)
+  recordId         String    @db.Char(36)
+  sharedWithUserId String    @db.Char(36)
+  permission       String    @default("VIEW") @db.VarChar(20)
+  expiresAt        DateTime?
+  revokedAt        DateTime?
+  createdAt        DateTime  @default(now())
+
+  record     MedicalRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  sharedWith User          @relation("ShareRecipient", fields: [sharedWithUserId], references: [id])
+
+  @@index([sharedWithUserId, revokedAt])
+  @@index([recordId])
+  @@map("record_shares")
+}
+
+model RecordExtraction {
+  id               String           @id @default(uuid()) @db.Char(36)
+  recordId         String           @db.Char(36)
+  extractionStatus ExtractionStatus @default(PENDING)
+  extractedText    String?          @db.LongText
+  structuredData   Json?
+  modelVersion     String?          @db.VarChar(100)
+  reviewedById     String?          @db.Char(36)
+  reviewedAt       DateTime?
+  createdAt        DateTime         @default(now())
+
+  record     MedicalRecord @relation(fields: [recordId], references: [id], onDelete: Cascade)
+  reviewedBy User?         @relation("ExtractionReviewer", fields: [reviewedById], references: [id])
+
+  @@index([recordId])
+  @@map("record_extractions")
+}
+
+// ───────────────────── Prescription & medication ─────────────────────
+
+model Prescription {
+  id                 String             @id @default(uuid()) @db.Char(36)
+  patientId          String             @db.Char(36)
+  doctorId           String             @db.Char(36)
+  consultationId     String?            @db.Char(36)
+  status             PrescriptionStatus @default(DRAFT)
+  /// Advice shown to the patient (diet, tests, follow-up).
+  notes              String?            @db.Text
+  /// Short clinical summary printed on the prescription.
+  diagnosis          String?            @db.VarChar(500)
+  issuedAt           DateTime?
+  cancelledAt        DateTime?
+  cancellationReason String?            @db.VarChar(500)
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @default(now()) @updatedAt
+
+  patient      PatientProfile     @relation(fields: [patientId], references: [id])
+  doctor       DoctorProfile      @relation(fields: [doctorId], references: [id])
+  consultation Consultation?      @relation(fields: [consultationId], references: [id])
+  items        PrescriptionItem[]
+
+  @@index([patientId, issuedAt])
+  @@index([doctorId])
+  @@index([consultationId])
+  @@map("prescriptions")
+}
+
+model PrescriptionItem {
+  id             String  @id @default(uuid()) @db.Char(36)
+  prescriptionId String  @db.Char(36)
+  medicineName   String  @db.VarChar(200)
+  strength       String? @db.VarChar(100)
+  dosage         String  @db.VarChar(100)
+  route          String? @db.VarChar(50)
+  frequency      String  @db.VarChar(100)
+  duration       String? @db.VarChar(100)
+  instructions   String? @db.Text
+
+  prescription Prescription         @relation(fields: [prescriptionId], references: [id], onDelete: Cascade)
+  reminders    MedicationReminder[]
+
+  @@index([prescriptionId])
+  @@map("prescription_items")
+}
+
+model MedicationReminder {
+  id                 String  @id @default(uuid()) @db.Char(36)
+  patientId          String  @db.Char(36)
+  prescriptionItemId String? @db.Char(36)
+  label              String  @db.VarChar(200)
+  /// Local wall-clock time "HH:mm" in `timezone`
+  reminderTime       String  @db.VarChar(5)
+  timezone           String  @default("Asia/Dhaka") @db.VarChar(64)
+  enabled            Boolean @default(true)
+
+  patient          PatientProfile    @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  prescriptionItem PrescriptionItem? @relation(fields: [prescriptionItemId], references: [id])
+  logs             MedicationLog[]
+
+  @@index([patientId, enabled])
+  @@map("medication_reminders")
+}
+
+model MedicationLog {
+  id          String              @id @default(uuid()) @db.Char(36)
+  reminderId  String              @db.Char(36)
+  scheduledAt DateTime
+  status      MedicationLogStatus
+  recordedAt  DateTime            @default(now())
+
+  reminder MedicationReminder @relation(fields: [reminderId], references: [id], onDelete: Cascade)
+
+  @@index([reminderId, scheduledAt])
+  @@map("medication_logs")
+}
+
+// ───────────────────────── Health metrics ─────────────────────────
+
+model HealthMetric {
+  id         String     @id @default(uuid()) @db.Char(36)
+  patientId  String     @db.Char(36)
+  metricType String     @db.VarChar(50)
+  value      Decimal    @db.Decimal(10, 3)
+  /// Second value for paired metrics such as blood pressure (diastolic).
+  value2     Decimal?   @db.Decimal(10, 3)
+  unit       String     @db.VarChar(20)
+  measuredAt DateTime
+  source     DataSource @default(PATIENT_REPORTED)
+  notes      String?    @db.VarChar(500)
+  createdAt  DateTime   @default(now())
+
+  patient PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+
+  @@index([patientId, metricType, measuredAt])
+  @@map("health_metrics")
+}
+
+// ─────────────────────────── AI & knowledge ───────────────────────────
+
+model AiConversation {
+  id        String             @id @default(uuid()) @db.Char(36)
+  patientId String             @db.Char(36)
+  title     String?            @db.VarChar(200)
+  status    ConversationStatus @default(ACTIVE)
+  createdAt DateTime           @default(now())
+  updatedAt DateTime           @updatedAt
+
+  patient     PatientProfile @relation(fields: [patientId], references: [id], onDelete: Cascade)
+  messages    AiMessage[]
+  auditEvents AiAuditEvent[]
+
+  @@index([patientId, updatedAt])
+  @@map("ai_conversations")
+}
+
+model AiMessage {
+  id             String         @id @default(uuid()) @db.Char(36)
+  conversationId String         @db.Char(36)
+  role           AiMessageRole
+  content        String         @db.Text
+  safetyStatus   AiSafetyStatus @default(OK)
+  modelVersion   String?        @db.VarChar(100)
+  promptVersion  String?        @db.VarChar(50)
+  /// IDs of ai_sources chunks actually retrieved for this answer.
+  sourceIds      Json?
+  createdAt      DateTime       @default(now())
+
+  conversation AiConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  feedback     AiFeedback[]
+
+  @@index([conversationId, createdAt])
+  @@map("ai_messages")
+}
+
+model AiSource {
+  id           String         @id @default(uuid()) @db.Char(36)
+  title        String         @db.VarChar(255)
+  publisher    String?        @db.VarChar(200)
+  sourceUrl    String?        @db.VarChar(500)
+  license      String?        @db.VarChar(100)
+  language     Language       @default(EN)
+  reviewedById String?        @db.Char(36)
+  reviewedAt   DateTime?
+  version      String?        @db.VarChar(50)
+  status       AiSourceStatus @default(DRAFT)
+  createdAt    DateTime       @default(now())
+
+  reviewedBy User? @relation("SourceReviewer", fields: [reviewedById], references: [id])
+
+  @@index([status])
+  @@map("ai_sources")
+}
+
+model AiFeedback {
+  id        String   @id @default(uuid()) @db.Char(36)
+  messageId String   @db.Char(36)
+  userId    String   @db.Char(36)
+  rating    Int      @db.TinyInt
+  feedback  String?  @db.Text
+  createdAt DateTime @default(now())
+
+  message AiMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  user    User      @relation(fields: [userId], references: [id])
+
+  @@index([messageId])
+  @@map("ai_feedback")
+}
+
+model AiAuditEvent {
+  id             String   @id @default(uuid()) @db.Char(36)
+  userId         String?  @db.Char(36)
+  conversationId String?  @db.Char(36)
+  action         String   @db.VarChar(100)
+  modelVersion   String?  @db.VarChar(100)
+  metadata       Json?
+  createdAt      DateTime @default(now())
+
+  user         User?           @relation(fields: [userId], references: [id])
+  conversation AiConversation? @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+
+  @@index([conversationId])
+  @@index([createdAt])
+  @@map("ai_audit_events")
+}
+
+// ──────────────────────────── Platform ────────────────────────────
+
+model Notification {
+  id           String    @id @default(uuid()) @db.Char(36)
+  userId       String    @db.Char(36)
+  type         String    @db.VarChar(50)
+  /// Generic, lock-screen-safe text. Never put diagnoses or medication here.
+  title        String    @db.VarChar(200)
+  bodyTemplate String    @db.VarChar(500)
+  data         Json?
+  readAt       DateTime?
+  createdAt    DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+  @@map("notifications")
+}
+
+model DeviceToken {
+  id         String         @id @default(uuid()) @db.Char(36)
+  userId     String         @db.Char(36)
+  token      String         @unique @db.VarChar(255)
+  platform   DevicePlatform
+  lastSeenAt DateTime       @default(now())
+  revokedAt  DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("device_tokens")
+}
+
+model Payment {
+  id                String        @id @default(uuid()) @db.Char(36)
+  appointmentId     String        @db.Char(36)
+  provider          String        @db.VarChar(50)
+  providerReference String?       @unique @db.VarChar(255)
+  idempotencyKey    String        @unique @db.VarChar(100)
+  amount            Decimal       @db.Decimal(10, 2)
+  currency          String        @db.VarChar(3)
+  status            PaymentStatus @default(PENDING)
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+
+  appointment Appointment @relation(fields: [appointmentId], references: [id])
+
+  @@index([appointmentId])
+  @@map("payments")
+}
+
+model AuditLog {
+  id           String   @id @default(uuid()) @db.Char(36)
+  actorId      String?  @db.Char(36)
+  action       String   @db.VarChar(100)
+  resourceType String?  @db.VarChar(50)
+  resourceId   String?  @db.Char(36)
+  reason       String?  @db.VarChar(500)
+  ipHash       String?  @db.Char(64)
+  metadata     Json?
+  createdAt    DateTime @default(now())
+
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([actorId, createdAt])
+  @@index([resourceType, resourceId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+model SupportTicket {
+  id        String         @id @default(uuid()) @db.Char(36)
+  userId    String         @db.Char(36)
+  subject   String         @db.VarChar(200)
+  body      String         @db.Text
+  status    TicketStatus   @default(OPEN)
+  priority  TicketPriority @default(MEDIUM)
+  createdAt DateTime       @default(now())
+  updatedAt DateTime       @updatedAt
+
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([status, priority])
+  @@map("support_tickets")
+}
