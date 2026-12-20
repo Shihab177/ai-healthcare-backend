@@ -49,6 +49,7 @@ For local scripts you can set `MFA_REQUIRED_ROLES=` (empty) to switch this off.
 | `npm run build` / `npm start` | Compile to `dist/` and run |
 | `npm run typecheck` | TypeScript check |
 | `npm test` | Unit + HTTP tests (no database or AI credentials needed) |
+| `npm run test:integration` | End-to-end test of every API against `TEST_DATABASE_URL`: starts the server on port 5055 (`INTEGRATION_PORT`), runs patient, doctor, admin and support flows, then stops it. Needs `SEED_ADMIN_EMAIL`/`SEED_ADMIN_PASSWORD`; uses the fake AI provider and local storage. Adds `full-*@example.com` test data on each run |
 | `npm run prisma:migrate` | Create/apply a migration |
 | `npm run prisma:studio` | Browse the database |
 | `npm run db:seed` | Seed reference data |
