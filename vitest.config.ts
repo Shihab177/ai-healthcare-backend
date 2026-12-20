@@ -1,6 +1,10 @@
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
+  // Windows: started from a lower-case drive path (d:\...), vitest loads two copies of
+  // its runner and every suite fails with "Cannot read properties of undefined (reading
+  // 'config')". An upper-case drive letter keeps it to one copy.
+  root: process.cwd().replace(/^[a-z]:/, (drive) => drive.toUpperCase()),
   test: {
     environment: 'node',
     include: ['tests/**/*.test.ts'],
