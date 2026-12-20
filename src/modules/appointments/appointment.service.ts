@@ -30,6 +30,7 @@ const appointmentInclude = {
   patient: {
     select: { id: true, userId: true, dateOfBirth: true, sex: true, user: { select: { fullName: true } } },
   },
+  clinic: { select: { id: true, name: true, address: true, city: true, phone: true } },
   consultation: {
     select: {
       id: true,
@@ -85,6 +86,7 @@ function toView(row: AppointmentRow, actor: Actor) {
       age: ageFrom(row.patient.dateOfBirth),
       sex: row.patient.sex,
     },
+    clinic: row.clinic,
     consultation: row.consultation
       ? {
           id: row.consultation.id,
@@ -172,6 +174,30 @@ const N = {
   completed: ['Consultation completed', 'Your consultation is complete. Open the app to see the follow-up plan.'],
 } as const;
 
+/**
+ * The clinic of an in-person visit. ONLINE visits have none. With no clinicId,
+ * a doctor's only active clinic is used; a doctor with several must be told which;
+ * a doctor with none is booked without one (the location is arranged directly).
+ */
+async function resolveClinic(doctorId: string, type: 'IN_PERSON' | 'ONLINE', clinicId: string | undefined) {
+  if (type === 'ONLINE') return null;
+  const links = await prisma.clinicDoctor.findMany({
+    where: { doctorId, clinic: { status: 'ACTIVE' }, ...(clinicId ? { clinicId } : {}) },
+    select: { clinicId: true },
+    take: 2,
+  });
+  if (clinicId) {
+    if (!links.length) {
+      throw new AppError(400, 'CLINIC_NOT_AVAILABLE', 'This doctor does not see patients at that clinic', { field: 'clinicId' });
+    }
+    return clinicId;
+  }
+  if (links.length > 1) {
+    throw new AppError(400, 'CLINIC_REQUIRED', 'This doctor works at several clinics. Choose one with clinicId', { field: 'clinicId' });
+  }
+  return links[0]?.clinicId ?? null;
+}
+
 // ─────────────────────────── Patient ───────────────────────────
 
 export async function holdSlot(userId: string, doctorId: string, startsAt: Date) {
@@ -232,6 +258,7 @@ export async function book(userId: string, input: BookAppointmentInput, ip?: str
   // Re-validate against the live schedule (time off may have been added since the hold).
   const free = await requireFreeSlot(doctorId, startsAt, patientId);
   await assertPatientFree(patientId, free.startsAt, free.endsAt);
+  const clinicId = await resolveClinic(doctorId, input.type, input.clinicId);
 
   const status: AppointmentStatus = doctor.autoConfirmBookings ? 'CONFIRMED' : 'REQUESTED';
   const now = new Date();
@@ -243,6 +270,7 @@ export async function book(userId: string, input: BookAppointmentInput, ip?: str
         patientId,
         doctorId,
         slotId: slot.id,
+        clinicId,
         type: input.type,
         status,
         startsAt: free.startsAt,

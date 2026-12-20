@@ -2310,6 +2310,47 @@
           ]
         },
         {
+          "name": "Book in-person at a clinic (PATIENT)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/appointments",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "appointments"
+              ]
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{patientToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"doctorId\": \"{{doctorId}}\",\n  \"startsAt\": \"{{slotStartsAt}}\",\n  \"type\": \"IN_PERSON\",\n  \"clinicId\": \"{{clinicId}}\",\n  \"reason\": \"Follow-up check\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "description": "In-person visit at one of the doctor's active clinics. clinicId may be left out when the doctor works at one clinic (it is used) or none. ONLINE visits cannot have a clinic. Errors: 400 CLINIC_REQUIRED (doctor has several clinics), 400 CLINIC_NOT_AVAILABLE."
+          }
+        },
+        {
           "name": "My appointments (PATIENT)",
           "request": {
             "method": "GET",

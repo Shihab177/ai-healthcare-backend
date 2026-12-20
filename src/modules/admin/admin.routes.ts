@@ -59,6 +59,7 @@ const appointmentsQuery = paginationQuery.extend({
   to: z.iso.datetime({ offset: true }).optional(),
   doctorId: z.uuid().optional(),
   patientId: z.uuid().optional(),
+  clinicId: z.uuid().optional(),
 });
 
 const periodQuery = z.object({

@@ -19,12 +19,21 @@ export const bookAppointmentSchema = z
     doctorId: z.uuid().optional(),
     startsAt: instant.optional(),
     type: z.enum(['IN_PERSON', 'ONLINE']),
+    /**
+     * Where an in-person visit happens: one of the doctor's active clinics.
+     * Optional when the doctor works at one clinic (it is used) or at none.
+     */
+    clinicId: z.uuid().optional(),
     reason: z.string().trim().max(1000).optional(),
   })
   .strict()
   .refine((d) => d.slotId || (d.doctorId && d.startsAt), {
     message: 'Provide slotId, or doctorId and startsAt',
     path: ['slotId'],
+  })
+  .refine((d) => d.type === 'IN_PERSON' || !d.clinicId, {
+    message: 'A clinic can only be chosen for an in-person visit',
+    path: ['clinicId'],
   });
 
 export const rescheduleSchema = z.object({ startsAt: instant }).strict();

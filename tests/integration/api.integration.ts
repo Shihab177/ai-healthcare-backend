@@ -437,6 +437,43 @@ check('doctor cancel without a reason → 400', r.status === 400, r.body);
 r = await call('POST', `/appointments/${a5}/cancel`, { token: D.token, body: { reason: 'Emergency at the hospital' } });
 check('POST /appointments/:id/cancel (doctor)', ok(r) && r.body.data.status === 'CANCELLED', r.body);
 
+// Clinic of an in-person visit
+{
+  const mk = async (name: string) =>
+    (await call('POST', '/admin/clinics', { token: A, body: { name: `${name} ${stamp}`, address: '1 Test Road', city: 'Dhaka' } })).body?.data?.id as string;
+  const c1 = await mk('Smoke Clinic One');
+  const c2 = await mk('Smoke Clinic Two');
+  const c3 = await mk('Smoke Clinic Other');
+  check('admin creates three clinics', c1 && c2 && c3);
+  await call('PUT', `/admin/clinics/${c1}/doctors/${doctorId}`, { token: A, body: {} });
+  const book = (body: object) => call('POST', '/appointments', { token: P.token, body: { doctorId, startsAt: nextSlot(), ...body } });
+  r = await book({ type: 'IN_PERSON' });
+  const ac1 = r.body?.data?.id;
+  check('in-person, doctor at one clinic, no clinicId → that clinic is saved', ok(r, 201) && r.body.data.clinic?.id === c1, r.body);
+  r = await book({ type: 'ONLINE' });
+  check('online visit has no clinic', ok(r, 201) && r.body.data.clinic === null, r.body);
+  r = await book({ type: 'ONLINE', clinicId: c1 });
+  check('online visit with a clinicId → 400', r.status === 400, r.body);
+  await call('PUT', `/admin/clinics/${c2}/doctors/${doctorId}`, { token: A, body: {} });
+  r = await book({ type: 'IN_PERSON' });
+  check('doctor at two clinics, no clinicId → 400 CLINIC_REQUIRED', r.status === 400 && r.body.error.code === 'CLINIC_REQUIRED', r.body);
+  r = await book({ type: 'IN_PERSON', clinicId: c3 });
+  check('clinic the doctor does not work at → 400 CLINIC_NOT_AVAILABLE', r.status === 400 && r.body.error.code === 'CLINIC_NOT_AVAILABLE', r.body);
+  r = await book({ type: 'IN_PERSON', clinicId: c2 });
+  const ac2 = r.body?.data?.id;
+  check('chosen clinic is saved', ok(r, 201) && r.body.data.clinic?.id === c2 && r.body.data.clinic.name.startsWith('Smoke Clinic Two'), r.body);
+  await call('PATCH', `/admin/clinics/${c2}`, { token: A, body: { status: 'INACTIVE' } });
+  r = await book({ type: 'IN_PERSON', clinicId: c2 });
+  check('inactive clinic cannot be booked → 400', r.status === 400 && r.body.error.code === 'CLINIC_NOT_AVAILABLE', r.body);
+  r = await call('GET', `/appointments/${ac1}`, { token: D.token });
+  check('doctor sees the clinic on the appointment', ok(r) && r.body.data.clinic?.id === c1, r.body);
+  r = await call('GET', `/admin/appointments?clinicId=${c2}`, { token: A });
+  check('GET /admin/appointments?clinicId= filters by clinic', ok(r) && r.text.includes(ac2) && !r.text.includes(ac1), r.body);
+  // Free the doctor again for the rest of the run.
+  for (const id of [ac1, ac2]) await call('POST', `/appointments/${id}/cancel`, { token: P.token, body: { reason: 'Clinic test done' } });
+  for (const c of [c1, c2]) await call('DELETE', `/admin/clinics/${c}/doctors/${doctorId}`, { token: A });
+}
+
 r = await call('GET', '/appointments?scope=all', { token: P.token });
 check('GET /appointments (patient, all)', ok(r) && [a1, a2, a4, a5].every((id) => JSON.stringify(r.body).includes(id)), r.body);
 r = await call('GET', `/appointments/${a1}`, { token: P.token });

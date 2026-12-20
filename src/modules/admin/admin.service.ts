@@ -250,6 +250,7 @@ const adminAppointmentSelect = {
   cancelledById: true,
   doctor: { select: { id: true, user: { select: { id: true, fullName: true } } } },
   patient: { select: { id: true, user: { select: { id: true, fullName: true } } } },
+  clinic: { select: { id: true, name: true, city: true } },
 } as const;
 
 export async function listAppointments(
@@ -259,6 +260,7 @@ export async function listAppointments(
     to?: string | undefined;
     doctorId?: string | undefined;
     patientId?: string | undefined;
+    clinicId?: string | undefined;
   },
   pagination: Pagination,
 ) {
@@ -266,6 +268,7 @@ export async function listAppointments(
     ...(filters.status ? { status: filters.status } : {}),
     ...(filters.doctorId ? { doctorId: filters.doctorId } : {}),
     ...(filters.patientId ? { patientId: filters.patientId } : {}),
+    ...(filters.clinicId ? { clinicId: filters.clinicId } : {}),
     ...(filters.from || filters.to
       ? { startsAt: { ...(filters.from ? { gte: new Date(filters.from) } : {}), ...(filters.to ? { lte: new Date(filters.to) } : {}) } }
       : {}),

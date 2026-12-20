@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app.js';
 import { AI_CONSENT_PURPOSE, AI_CONSENT_VERSION } from '../src/modules/ai/ai.policy.js';
 import { createClinicSchema, linkDoctorSchema, updateClinicSchema } from '../src/modules/clinics/clinic.schema.js';
+import { bookAppointmentSchema } from '../src/modules/appointments/appointment.schema.js';
 import { listDoctorsQuery } from '../src/modules/doctors/doctor.schema.js';
 import { TERMS_PURPOSE, TERMS_VERSION, consentState } from '../src/modules/patients/consent.policy.js';
 import { grantConsentSchema } from '../src/modules/patients/patient.schema.js';
@@ -84,5 +85,23 @@ describe('new routes require sign-in', () => {
   ] as const)('%s %s → 401', async (method, path) => {
     const res = await request(app)[method](path);
     expect(res.status).toBe(401);
+  });
+});
+
+describe('booking a clinic', () => {
+  const base = { doctorId: '11111111-1111-4111-8111-111111111111', startsAt: '2027-01-10T10:00:00+06:00' };
+  const clinicId = '22222222-2222-4222-8222-222222222222';
+
+  it('accepts a clinic for an in-person visit, and none at all', () => {
+    expect(bookAppointmentSchema.safeParse({ ...base, type: 'IN_PERSON', clinicId }).success).toBe(true);
+    expect(bookAppointmentSchema.safeParse({ ...base, type: 'IN_PERSON' }).success).toBe(true);
+    expect(bookAppointmentSchema.safeParse({ ...base, type: 'ONLINE' }).success).toBe(true);
+  });
+
+  it('refuses a clinic for an online visit, and a malformed id', () => {
+    const online = bookAppointmentSchema.safeParse({ ...base, type: 'ONLINE', clinicId });
+    expect(online.success).toBe(false);
+    expect(online.error?.issues[0]?.path).toEqual(['clinicId']);
+    expect(bookAppointmentSchema.safeParse({ ...base, type: 'IN_PERSON', clinicId: 'clinic-1' }).success).toBe(false);
   });
 });
