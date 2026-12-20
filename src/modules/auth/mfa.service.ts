@@ -9,7 +9,7 @@ import { prisma } from '../../database/prisma.js';
 import type { RoleName } from '../../generated/prisma/enums.js';
 import { recordAudit } from '../audit-logs/audit-log.service.js';
 import { notify } from '../notifications/notification.service.js';
-import { createSession, loadRoles, recordFailedAttempt } from './auth.service.js';
+import { accountLocked, createSession, loadRoles, recordFailedAttempt, reserveAttempt } from './auth.service.js';
 import { verifyMfaToken } from './token.service.js';
 
 interface RequestContext {
@@ -149,18 +149,17 @@ export async function verifyLogin(mfaToken: string, code: string, ctx: RequestCo
   const userId = verifyMfaToken(mfaToken);
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    select: { id: true, status: true, lockedUntil: true, failedLoginAttempts: true, mfaSecretEnc: true, mfaLastUsedStep: true, mfaEnabledAt: true },
+    select: { id: true, status: true, mfaSecretEnc: true, mfaLastUsedStep: true, mfaEnabledAt: true },
   });
   if (!user || user.status !== 'ACTIVE' || !user.mfaEnabledAt) {
     throw AppError.unauthorized('The sign-in step expired. Please sign in again', 'MFA_TOKEN_INVALID');
   }
-  if (user.lockedUntil && user.lockedUntil > new Date()) {
-    throw new AppError(423, 'ACCOUNT_LOCKED', 'Too many failed attempts. Please try again later');
-  }
+  // Same attempt counter as the password step; a correct code resets it below.
+  if (!(await reserveAttempt(user.id))) throw accountLocked();
 
   const method = await checkSecondFactor(user, code, true);
   if (!method) {
-    await recordFailedAttempt(user, ctx, 'mfa');
+    await recordFailedAttempt(user.id, ctx, 'mfa');
     throw AppError.unauthorized('That code is not correct', 'MFA_CODE_INVALID');
   }
 

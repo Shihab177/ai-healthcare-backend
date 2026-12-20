@@ -6,6 +6,7 @@ import { env } from '../../config/env.js';
 import { prisma } from '../../database/prisma.js';
 import type { Prisma } from '../../generated/prisma/client.js';
 import type { RecordType } from '../../generated/prisma/enums.js';
+import { actsAs } from '../../middlewares/authorize.js';
 import type { AuthContext } from '../../types/express.js';
 import { recordAudit } from '../audit-logs/audit-log.service.js';
 import { notify } from '../notifications/notification.service.js';
@@ -61,7 +62,7 @@ async function loadForUser(auth: AuthContext, id: string, allowShared: boolean) 
 
   if (record.patient.userId === auth.userId) return { record, access: 'OWNER' as Access };
 
-  if (allowShared && auth.roles.includes('DOCTOR') && record.status === 'AVAILABLE') {
+  if (allowShared && actsAs(auth, 'DOCTOR') && record.status === 'AVAILABLE') {
     const [share, doctor] = await Promise.all([
       prisma.recordShare.findFirst({ where: { recordId: id, sharedWithUserId: auth.userId, ...activeShareWhere() } }),
       prisma.doctorProfile.findUnique({ where: { userId: auth.userId }, select: { verificationStatus: true } }),
@@ -383,4 +384,39 @@ export async function accessLog(auth: AuthContext, id: string, pagination: Pagin
     total,
     pagination,
   );
+}
+
+// ─────────────────────────── Cleanup ───────────────────────────
+
+/** Upload links expire after an hour, so a record still pending after this was abandoned. */
+const ABANDONED_UPLOAD_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Removes uploads that were started but never completed: the record is marked
+ * DELETED and any file the client did upload is deleted from storage, so
+ * unchecked files do not pile up. Safe on several instances: each record is
+ * claimed with a conditional update before its file is touched.
+ */
+export async function cleanupAbandonedUploads(now = new Date(), batchSize = 100) {
+  const stale = await prisma.medicalRecord.findMany({
+    where: { status: 'PENDING_UPLOAD', createdAt: { lt: new Date(now.getTime() - ABANDONED_UPLOAD_MS) } },
+    select: { id: true, storagePublicId: true },
+    orderBy: { createdAt: 'asc' },
+    take: batchSize,
+  });
+
+  let removed = 0;
+  for (const record of stale) {
+    const { count } = await prisma.medicalRecord.updateMany({
+      where: { id: record.id, status: 'PENDING_UPLOAD' },
+      data: { status: 'DELETED', deletedAt: now, rejectReason: 'Upload was not completed' },
+    });
+    if (count === 0) continue; // completed or claimed by another instance meanwhile
+    removed++;
+    await storage()
+      .remove(record.storagePublicId)
+      .catch((err) => logger.error({ err, recordId: record.id }, 'Failed to delete abandoned upload from storage; needs cleanup'));
+    await recordAudit({ actorId: null, action: 'RECORD_UPLOAD_ABANDONED', resourceType: RESOURCE, resourceId: record.id });
+  }
+  return removed;
 }

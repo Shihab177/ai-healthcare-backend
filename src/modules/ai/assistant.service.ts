@@ -31,6 +31,9 @@ import {
   type ReplyLanguage,
 } from './safety.js';
 
+/** Audit actions that use up the hourly AI message allowance. */
+const COUNTED_AI_ACTIONS = ['AI_MESSAGE', 'AI_MESSAGE_FAILED'] as const;
+
 type SafetyStatus = 'OK' | 'EMERGENCY_ESCALATED' | 'REFUSED' | 'BLOCKED' | 'INSUFFICIENT_EVIDENCE';
 
 export interface StoredCitation {
@@ -321,11 +324,19 @@ export async function sendMessage(userId: string, conversationId: string, rawCon
     throw AppError.forbidden('Please read and accept the AI assistant terms first', 'AI_CONSENT_REQUIRED');
   }
 
-  const since = new Date(Date.now() - 60 * 60 * 1000);
-  const recent = await prisma.aiMessage.count({
-    where: { role: 'USER', createdAt: { gte: since }, conversation: { patientId } },
+  // Hourly limit. The audit row is written first, as a reservation, and then
+  // counted, so parallel requests cannot all slip under the limit. Audit rows
+  // outlive deleted conversations, so deleting a chat does not reset the count,
+  // and a failed request keeps its row (as AI_MESSAGE_FAILED), so it counts too.
+  const reservation = await prisma.aiAuditEvent.create({
+    data: { userId, conversationId, action: 'AI_MESSAGE', metadata: { pending: true } },
+    select: { id: true },
   });
-  if (recent >= env.AI_MESSAGES_PER_HOUR) {
+  const used = await prisma.aiAuditEvent.count({
+    where: { userId, action: { in: [...COUNTED_AI_ACTIONS] }, createdAt: { gte: new Date(Date.now() - 60 * 60 * 1000) } },
+  });
+  if (used > env.AI_MESSAGES_PER_HOUR) {
+    await prisma.aiAuditEvent.delete({ where: { id: reservation.id } });
     throw AppError.tooManyRequests('You have reached the hourly limit for the AI assistant. Please try again later.');
   }
 
@@ -334,7 +345,18 @@ export async function sendMessage(userId: string, conversationId: string, rawCon
   const lang = detectLanguage(question);
 
   const started = Date.now();
-  const draft = await draftReply(conversationId, question, lang);
+  let draft: AssistantDraft;
+  try {
+    draft = await draftReply(conversationId, question, lang);
+  } catch (err) {
+    await prisma.aiAuditEvent
+      .update({
+        where: { id: reservation.id },
+        data: { action: 'AI_MESSAGE_FAILED', metadata: { error: err instanceof AppError ? err.code : 'INTERNAL_ERROR' } },
+      })
+      .catch((e: unknown) => logger.error({ err: e }, 'Failed to record failed AI message'));
+    throw err;
+  }
   const latencyMs = Date.now() - started;
   const safetyStatus = SAFETY_BY_KIND[draft.kind];
 
@@ -368,11 +390,9 @@ export async function sendMessage(userId: string, conversationId: string, rawCon
       data: { title: conversation.title ?? question.slice(0, 60), updatedAt: new Date() },
     });
     // Metadata only. Message text stays in the conversation, which the patient can delete.
-    await tx.aiAuditEvent.create({
+    await tx.aiAuditEvent.update({
+      where: { id: reservation.id },
       data: {
-        userId,
-        conversationId,
-        action: 'AI_MESSAGE',
         modelVersion: draft.modelVersion,
         metadata: {
           kind: draft.kind,

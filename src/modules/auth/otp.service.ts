@@ -70,12 +70,21 @@ export async function consumeOtp(destination: string, purpose: OtpPurpose, code:
 
   const invalid = AppError.badRequest('Invalid or expired code');
 
-  if (!otp || otp.expiresAt <= new Date() || otp.attempts >= env.OTP_MAX_ATTEMPTS) {
+  if (!otp || otp.expiresAt <= new Date()) {
     throw invalid;
   }
 
+  // Take an attempt before comparing, in one conditional update. Checking the
+  // count first and incrementing after would let parallel guesses all pass the
+  // check, so the attempt limit would not hold. The correct guess uses an
+  // attempt too: OTP_MAX_ATTEMPTS is the total number of tries.
+  const reserved = await prisma.otpVerification.updateMany({
+    where: { id: otp.id, consumedAt: null, attempts: { lt: env.OTP_MAX_ATTEMPTS } },
+    data: { attempts: { increment: 1 } },
+  });
+  if (reserved.count === 0) throw invalid;
+
   if (!safeEqualHex(otp.codeHash, hashCode(destination, purpose, code))) {
-    await prisma.otpVerification.update({ where: { id: otp.id }, data: { attempts: { increment: 1 } } });
     throw invalid;
   }
 

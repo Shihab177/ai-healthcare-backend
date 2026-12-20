@@ -178,21 +178,54 @@ export async function resendRegistrationOtp(identifier: string) {
 
 // ───────────────────────────── Login ─────────────────────────────
 
-/** Count a failed password or second-factor attempt; lock the account after MAX_FAILED_LOGINS. */
-export async function recordFailedAttempt(user: { id: string; failedLoginAttempts: number }, ctx: RequestContext, kind: 'password' | 'mfa') {
-  const attempts = user.failedLoginAttempts + 1;
-  const lock = attempts >= MAX_FAILED_LOGINS;
-  await prisma.user.update({
-    where: { id: user.id },
-    data: lock
-      ? { failedLoginAttempts: 0, lockedUntil: new Date(Date.now() + LOCK_MINUTES * 60 * 1000) }
-      : { failedLoginAttempts: attempts },
+// Sign-in attempts (password or second factor) are counted in three steps:
+//   reserveAttempt  before checking the secret: one atomic increment, refused
+//                   when the account is locked or MAX_FAILED_LOGINS are in flight
+//   recordFailedAttempt  the secret was wrong: keep the count, lock at the limit
+//   releaseAttempt / reset to 0  the secret was right
+// Reserving first means parallel guesses cannot all pass a stale count check.
+
+const lockUntil = () => new Date(Date.now() + LOCK_MINUTES * 60 * 1000);
+const notLocked = (now: Date) => ({ OR: [{ lockedUntil: null }, { lockedUntil: { lte: now } }] });
+
+/** Take one attempt slot. False means the account is locked: answer 423 without checking anything. */
+export async function reserveAttempt(userId: string): Promise<boolean> {
+  const now = new Date();
+  const { count } = await prisma.user.updateMany({
+    where: { id: userId, failedLoginAttempts: { lt: MAX_FAILED_LOGINS }, ...notLocked(now) },
+    data: { failedLoginAttempts: { increment: 1 } },
+  });
+  if (count === 1) return true;
+  // The limit is reached but no lock is set (for example a request died after
+  // reserving). Lock now, so the account is usable again after LOCK_MINUTES.
+  await prisma.user.updateMany({
+    where: { id: userId, failedLoginAttempts: { gte: MAX_FAILED_LOGINS }, ...notLocked(now) },
+    data: { failedLoginAttempts: 0, lockedUntil: lockUntil() },
+  });
+  return false;
+}
+
+/** Give back a reserved slot when the outcome was not a failed guess. */
+export async function releaseAttempt(userId: string) {
+  await prisma.user.updateMany({
+    where: { id: userId, failedLoginAttempts: { gt: 0 } },
+    data: { failedLoginAttempts: { decrement: 1 } },
+  });
+}
+
+export const accountLocked = () => new AppError(423, 'ACCOUNT_LOCKED', 'Too many failed attempts. Please try again later');
+
+/** The reserved attempt failed: it stays counted, and the account locks at MAX_FAILED_LOGINS. */
+export async function recordFailedAttempt(userId: string, ctx: RequestContext, kind: 'password' | 'mfa') {
+  const { count: locked } = await prisma.user.updateMany({
+    where: { id: userId, failedLoginAttempts: { gte: MAX_FAILED_LOGINS } },
+    data: { failedLoginAttempts: 0, lockedUntil: lockUntil() },
   });
   await recordAudit({
-    actorId: user.id,
-    action: lock ? 'AUTH_ACCOUNT_LOCKED' : kind === 'mfa' ? 'AUTH_MFA_FAILED' : 'AUTH_LOGIN_FAILED',
+    actorId: userId,
+    action: locked ? 'AUTH_ACCOUNT_LOCKED' : kind === 'mfa' ? 'AUTH_MFA_FAILED' : 'AUTH_LOGIN_FAILED',
     resourceType: 'user',
-    resourceId: user.id,
+    resourceId: userId,
     ip: ctx.ip,
   });
 }
@@ -206,7 +239,7 @@ export async function login(identifier: string, password: string, ctx: RequestCo
 
   const user = await prisma.user.findFirst({
     where: identifierWhere(identifier),
-    select: { id: true, passwordHash: true, status: true, failedLoginAttempts: true, lockedUntil: true, mfaEnabledAt: true },
+    select: { id: true, passwordHash: true, status: true, mfaEnabledAt: true },
   });
 
   if (!user) {
@@ -214,16 +247,18 @@ export async function login(identifier: string, password: string, ctx: RequestCo
     throw invalid;
   }
 
-  if (user.lockedUntil && user.lockedUntil > new Date()) {
-    throw new AppError(423, 'ACCOUNT_LOCKED', 'Too many failed attempts. Please try again later');
-  }
+  if (!(await reserveAttempt(user.id))) throw accountLocked();
 
   const passwordOk = await argon2.verify(user.passwordHash, password);
 
   if (!passwordOk) {
-    await recordFailedAttempt(user, ctx, 'password');
+    await recordFailedAttempt(user.id, ctx, 'password');
     throw invalid;
   }
+
+  // From here the password was right: whatever happens, this was not a failed guess.
+  // A full sign-in resets the count below; every other exit gives the slot back.
+  if (user.status !== 'ACTIVE' || user.mfaEnabledAt) await releaseAttempt(user.id);
 
   // Status is checked only after the password, so it reveals nothing to guessers.
   if (user.status === 'PENDING_VERIFICATION') {
@@ -236,6 +271,8 @@ export async function login(identifier: string, password: string, ctx: RequestCo
   const rehash = argon2.needsRehash(user.passwordHash) ? await hashPassword(password) : undefined;
 
   // Two-factor: no session yet. The client exchanges this token plus a code at /auth/mfa/verify.
+  // Earlier failed codes stay counted (the slot was released, not reset), so the
+  // password cannot be used to clear the count between guesses at the code.
   if (user.mfaEnabledAt) {
     if (rehash) await prisma.user.update({ where: { id: user.id }, data: { passwordHash: rehash } });
     return { mfaRequired: true, mfaToken: signMfaToken(user.id), expiresIn: MFA_TOKEN_TTL_SECONDS };

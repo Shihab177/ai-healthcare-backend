@@ -4,6 +4,7 @@ import { paginated, toSkipTake, type Pagination } from '../../common/validation/
 import { prisma, type Tx } from '../../database/prisma.js';
 import type { Prisma } from '../../generated/prisma/client.js';
 import type { AppointmentStatus } from '../../generated/prisma/enums.js';
+import { actsAs } from '../../middlewares/authorize.js';
 import type { AuthContext } from '../../types/express.js';
 import { recordAudit } from '../audit-logs/audit-log.service.js';
 import { getOwnDoctorProfile } from '../doctors/doctor.service.js';
@@ -54,6 +55,9 @@ function ageFrom(dob: Date | null) {
 }
 
 function toView(row: AppointmentRow, actor: Actor) {
+  // Admins get the operational view only, as in /admin/appointments: no visit
+  // reason, cancellation text, follow-up plan or prescriptions (clinical content).
+  const clinical = actor !== 'ADMIN';
   return {
     id: row.id,
     status: row.status,
@@ -61,9 +65,9 @@ function toView(row: AppointmentRow, actor: Actor) {
     startsAt: row.startsAt,
     endsAt: row.endsAt,
     timezone: row.timezone,
-    reason: row.reason,
+    ...(clinical ? { reason: row.reason } : {}),
     fee: row.feeAmount ? { amount: row.feeAmount.toString(), currency: row.currency } : null,
-    cancellationReason: row.cancellationReason,
+    ...(clinical ? { cancellationReason: row.cancellationReason } : {}),
     cancelledAt: row.cancelledAt,
     confirmedAt: row.confirmedAt,
     checkedInAt: row.checkedInAt,
@@ -87,11 +91,15 @@ function toView(row: AppointmentRow, actor: Actor) {
           status: row.consultation.status,
           startedAt: row.consultation.startedAt,
           endedAt: row.consultation.endedAt,
-          followUpPlans: row.consultation.followUpPlans,
+          ...(clinical
+            ? {
+                followUpPlans: row.consultation.followUpPlans,
+                // Drafts are visible to the doctor only.
+                prescriptions: row.consultation.prescriptions.filter((p) => actor === 'DOCTOR' || p.issuedAt),
+              }
+            : {}),
           // Clinical notes are the doctor's working record; patients see the follow-up plan.
           ...(actor === 'DOCTOR' ? { notes: row.consultation.notes } : {}),
-          // Drafts are visible to the doctor only.
-          prescriptions: row.consultation.prescriptions.filter((p) => actor === 'DOCTOR' || p.issuedAt),
         }
       : null,
     allowedActions: allowedActions(row, actor),
@@ -108,7 +116,8 @@ async function loadForActor(auth: AuthContext, id: string) {
   let actor: Actor;
   if (row.patient.userId === auth.userId) actor = 'PATIENT';
   else if (row.doctor.userId === auth.userId) actor = 'DOCTOR';
-  else if (auth.roles.includes('ADMIN')) actor = 'ADMIN';
+  // actsAs, not roles.includes: an admin session without MFA must not get in here.
+  else if (actsAs(auth, 'ADMIN')) actor = 'ADMIN';
   else throw AppError.notFound('Appointment');
 
   return { row, actor };
