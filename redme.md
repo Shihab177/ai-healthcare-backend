@@ -387,14 +387,14 @@ Accessible chart and metric components.
 -   Swagger / OpenAPI: API documentation
 -   Multer: controlled upload handling
 -   Cloudinary SDK: media upload and management
--   BullMQ + Redis: background jobs
+-   In-process background jobs (MySQL-backed, safe on several instances)
 -   Socket.IO: realtime events if required
 -   Sentry: error monitoring
 
 ## Database & Infrastructure
 
 -   MySQL 8.x
--   Redis for cache, rate-limit storage, and background queues
+-   No Redis: jobs and state live in MySQL; rate limits are in memory per instance
 -   Cloudinary for images and approved document media
 -   Qdrant or managed vector database for RAG
 -   Docker / Docker Compose
@@ -460,7 +460,6 @@ npm install cookie-parser
 npm install multer cloudinary
 npm install pino pino-http
 npm install swagger-ui-express
-npm install bullmq ioredis
 npm install socket.io
 npm install express-async-errors
 
@@ -1014,7 +1013,7 @@ or security work to meet a calendar target.
 -   Separate local, staging, and production environments.
 -   Dockerize Express backend.
 -   Use managed MySQL where possible.
--   Use Redis for queues and cache.
+-   No Redis: background jobs run in-process against MySQL.
 -   Keep Cloudinary and AI credentials in a secrets manager.
 -   CI pipeline: lint, type-check, test, build, dependency audit.
 -   Database migration review and backup before production changes.
@@ -1037,7 +1036,6 @@ PORT=5000
 DATABASE_URL=
 JWT_ACCESS_SECRET=
 JWT_REFRESH_SECRET=
-REDIS_URL=
 
 CLOUDINARY_CLOUD_NAME=
 CLOUDINARY_API_KEY=
