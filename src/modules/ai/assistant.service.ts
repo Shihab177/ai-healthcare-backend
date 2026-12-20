@@ -6,6 +6,7 @@ import { env } from '../../config/env.js';
 import { prisma } from '../../database/prisma.js';
 import type { Prisma } from '../../generated/prisma/client.js';
 import { requireEnabled } from '../feature-flags/feature-flag.service.js';
+import { recordConsent, revokeConsentByPurpose } from '../patients/consent.service.js';
 import { getPatientIdForUser } from '../patients/patient.service.js';
 import {
   AI_CONSENT_PURPOSE,
@@ -62,30 +63,17 @@ export async function getConsent(userId: string) {
   };
 }
 
-export async function grantConsent(userId: string) {
+// Same records as /patients/me/consents; this endpoint stays for the AI screen.
+export async function grantConsent(userId: string, ip?: string) {
   const patientId = await getPatientIdForUser(userId);
-  await prisma.$transaction(async (tx) => {
-    await tx.patientConsent.updateMany({
-      where: { patientId, purpose: AI_CONSENT_PURPOSE, status: 'GRANTED' },
-      data: { status: 'REVOKED', revokedAt: new Date() },
-    });
-    await tx.patientConsent.create({
-      data: { patientId, purpose: AI_CONSENT_PURPOSE, version: AI_CONSENT_VERSION, status: 'GRANTED' },
-    });
-    await tx.aiAuditEvent.create({ data: { userId, action: 'AI_CONSENT_GRANTED', metadata: { version: AI_CONSENT_VERSION } } });
-  });
+  await prisma.$transaction((tx) =>
+    recordConsent(tx, { userId, patientId, purpose: AI_CONSENT_PURPOSE, version: AI_CONSENT_VERSION, ip }),
+  );
   return getConsent(userId);
 }
 
-export async function revokeConsent(userId: string) {
-  const patientId = await getPatientIdForUser(userId);
-  await prisma.$transaction(async (tx) => {
-    await tx.patientConsent.updateMany({
-      where: { patientId, purpose: AI_CONSENT_PURPOSE, status: 'GRANTED' },
-      data: { status: 'REVOKED', revokedAt: new Date() },
-    });
-    await tx.aiAuditEvent.create({ data: { userId, action: 'AI_CONSENT_REVOKED' } });
-  });
+export async function revokeConsent(userId: string, ip?: string) {
+  await revokeConsentByPurpose(userId, AI_CONSENT_PURPOSE, ip);
   return getConsent(userId);
 }
 

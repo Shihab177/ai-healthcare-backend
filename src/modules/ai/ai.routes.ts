@@ -35,11 +35,11 @@ aiRouter.get('/consent', async (req: Request, res: Response) => {
 
 aiRouter.post('/consent', async (req: Request, res: Response) => {
   parse(consentSchema, req.body);
-  res.json({ success: true, data: await assistant.grantConsent(requireAuth(req).userId) });
+  res.json({ success: true, data: await assistant.grantConsent(requireAuth(req).userId, req.ip) });
 });
 
 aiRouter.delete('/consent', async (req: Request, res: Response) => {
-  res.json({ success: true, data: await assistant.revokeConsent(requireAuth(req).userId) });
+  res.json({ success: true, data: await assistant.revokeConsent(requireAuth(req).userId, req.ip) });
 });
 
 aiRouter.post('/conversations', async (req: Request, res: Response) => {

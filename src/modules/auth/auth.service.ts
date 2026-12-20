@@ -10,6 +10,8 @@ import { recordAudit } from '../audit-logs/audit-log.service.js';
 import { revokeAllDevices } from '../notifications/device.service.js';
 import { messages } from '../notifications/messages.js';
 import { notify } from '../notifications/notification.service.js';
+import { TERMS_PURPOSE } from '../patients/consent.policy.js';
+import { recordConsent } from '../patients/consent.service.js';
 import type { RegisterInput } from './auth.schema.js';
 import { consumeOtp, issueOtp } from './otp.service.js';
 import { MFA_TOKEN_TTL_SECONDS, createRefreshToken, hashRefreshToken, signAccessToken, signMfaToken } from './token.service.js';
@@ -104,8 +106,20 @@ export async function register(input: RegisterInput, ctx: RequestContext) {
         roles: { create: { role: input.role } },
         ...(input.role === 'PATIENT' ? { patientProfile: { create: {} } } : { doctorProfile: { create: {} } }),
       },
-      select: { id: true },
+      select: { id: true, patientProfile: { select: { id: true } } },
     });
+
+    // Patients get a consent row so the accepted version shows in /patients/me/consents.
+    // Doctors have no patient profile; their accepted version stays in the audit log below.
+    if (created.patientProfile) {
+      await recordConsent(tx, {
+        userId: created.id,
+        patientId: created.patientProfile.id,
+        purpose: TERMS_PURPOSE,
+        version: input.acceptedTermsVersion,
+        ip: ctx.ip,
+      });
+    }
 
     await recordAudit(
       {

@@ -6,6 +6,9 @@ export const listDoctorsQuery = paginationQuery.extend({
   specialtyId: z.uuid().optional(),
   maxFee: z.coerce.number().nonnegative().optional(),
   language: z.string().trim().max(20).optional(),
+  clinicId: z.uuid().optional(),
+  /** City of a clinic the doctor works at. */
+  city: z.string().trim().min(1).max(100).optional(),
 });
 
 const profileFields = {

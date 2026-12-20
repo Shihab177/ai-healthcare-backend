@@ -17,7 +17,11 @@ const publicDoctorSelect = {
   verificationStatus: true,
   user: { select: { fullName: true } },
   specialties: { select: { specialty: { select: { id: true, name: true, nameBn: true } } } },
-  clinics: { select: { role: true, clinic: { select: { id: true, name: true, city: true } } } },
+  // Inactive clinics are hidden from patients.
+  clinics: {
+    where: { clinic: { status: 'ACTIVE' } },
+    select: { role: true, clinic: { select: { id: true, name: true, city: true } } },
+  },
 } satisfies Prisma.DoctorProfileSelect;
 
 type PublicDoctorRow = Prisma.DoctorProfileGetPayload<{ select: typeof publicDoctorSelect }>;
@@ -50,12 +54,26 @@ export async function listDoctors(query: z.infer<typeof listDoctorsQuery>) {
           OR: [
             { user: { fullName: { contains: query.q } } },
             { specialties: { some: { specialty: { name: { contains: query.q } } } } },
+            { clinics: { some: { clinic: { status: 'ACTIVE', name: { contains: query.q } } } } },
           ],
         }
       : {}),
     ...(query.specialtyId ? { specialties: { some: { specialtyId: query.specialtyId } } } : {}),
     ...(query.maxFee !== undefined ? { consultationFee: { lte: query.maxFee } } : {}),
     ...(query.language ? { languages: { contains: query.language } } : {}),
+    ...(query.clinicId || query.city
+      ? {
+          clinics: {
+            some: {
+              clinic: {
+                status: 'ACTIVE',
+                ...(query.clinicId ? { id: query.clinicId } : {}),
+                ...(query.city ? { city: { contains: query.city } } : {}),
+              },
+            },
+          },
+        }
+      : {}),
   };
 
   const [rows, total] = await Promise.all([

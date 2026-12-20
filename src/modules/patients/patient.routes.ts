@@ -7,8 +7,11 @@ import {
   createAllergySchema,
   createConditionSchema,
   createMedicationSchema,
+  grantConsentSchema,
   updatePatientSchema,
 } from './patient.schema.js';
+import * as consents from './consent.service.js';
+import { getMedicalSummary } from './medical-summary.service.js';
 import * as service from './patient.service.js';
 
 export const patientRouter = Router();
@@ -59,4 +62,27 @@ patientRouter.delete('/me/medications/:id', async (req: Request, res: Response) 
   const { id } = parse(uuidParam, req.params);
   await service.deleteMedication(requireAuth(req).userId, id);
   res.status(204).end();
+});
+
+// ── Health overview ──
+
+patientRouter.get('/me/medical-summary', async (req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.json({ success: true, data: await getMedicalSummary(requireAuth(req).userId) });
+});
+
+// ── Consents ──
+
+patientRouter.get('/me/consents', async (req: Request, res: Response) => {
+  res.json({ success: true, data: await consents.listConsents(requireAuth(req).userId) });
+});
+
+patientRouter.post('/me/consents', async (req: Request, res: Response) => {
+  const body = parse(grantConsentSchema, req.body);
+  res.status(201).json({ success: true, data: await consents.grantConsent(requireAuth(req).userId, body.purpose, body.version, req.ip) });
+});
+
+patientRouter.delete('/me/consents/:id', async (req: Request, res: Response) => {
+  const { id } = parse(uuidParam, req.params);
+  res.json({ success: true, data: await consents.revokeConsentById(requireAuth(req).userId, id, req.ip) });
 });

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { phoneSchema } from '../../common/validation/common.schema.js';
+import { CONSENT_PURPOSE_NAMES } from './consent.policy.js';
 
 const isoDate = z.iso.date(); // YYYY-MM-DD
 
@@ -56,3 +57,11 @@ export const createMedicationSchema = z
     message: 'End date must be after start date',
     path: ['endDate'],
   });
+
+export const grantConsentSchema = z
+  .object({
+    purpose: z.enum(CONSENT_PURPOSE_NAMES),
+    /** Version of the consent text the app showed to the patient. */
+    version: z.string().trim().min(1).max(20),
+  })
+  .strict();

@@ -5,6 +5,7 @@ import { parse } from '../../common/validation/parse.js';
 import { authenticate, requireAuth } from '../../middlewares/authenticate.js';
 import { authorize } from '../../middlewares/authorize.js';
 import { aiAdminRouter } from '../ai/ai.routes.js';
+import { clinicAdminRouter } from '../clinics/clinic.routes.js';
 import { listAuditLogs, recordAudit } from '../audit-logs/audit-log.service.js';
 import { featureFlagAdminRouter } from '../feature-flags/feature-flag.routes.js';
 import { deletionAdminRouter } from '../privacy/privacy.routes.js';
@@ -77,6 +78,7 @@ adminRouter.use(authenticate);
 adminRouter.use('/support', authorize('ADMIN', 'SUPPORT'), supportStaffRouter);
 adminRouter.use(authorize('ADMIN'));
 adminRouter.use('/ai', aiAdminRouter);
+adminRouter.use('/clinics', clinicAdminRouter);
 adminRouter.use('/feature-flags', featureFlagAdminRouter);
 adminRouter.use('/deletion-requests', deletionAdminRouter);
 
